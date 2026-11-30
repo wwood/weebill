@@ -245,12 +245,15 @@ The binary is installed as `weebill`. Weebill changes:
   a `.syl2db` that also records each genome's repeated k-mers, so they can be kept out of other
   genomes' coverage fits. Build one from FASTA with `weebill db-convert -g genomes/*.fna.gz -o db`
   (or `--gl list.txt`), which writes `db.syl3db`. Upstream sylph cannot read a `.syl3db`, hence the
-  separate suffix; name the output `db.syl2db` for a sylph-compatible database without repeats. EM output gains a `Shared_only_with` column naming any candidate that carries
-  every k-mer of the genome found in the sample when none of the genome's own k-mers were found, so
-  the two cannot be told apart. `--detect-missing-relatives` adds a test for a relative in the sample
+  separate suffix; name the output `db.syl2db` for a sylph-compatible database without repeats.
+  `--detect-missing-relatives` adds a test for a relative in the sample
   but missing from the database: it fits two coverage rates to the genome's k-mers that no other
   reported genome carries, and reports the rates (low = the genome's own coverage, high - low = the
   relative's) and a `Missing_relative` yes/no call.
+- **Ambiguous genomes flagged** — `profile` output (either `--reassign` mode) has a
+  `Shared_only_with` column after `Contig_name`, naming any candidate that carries every k-mer of
+  the genome found in the sample when none of the genome's own k-mers were found, so the two cannot
+  be told apart. Otherwise `NA`. This makes the profile one column wider than sylph's.
 - **Compressed sketches** — `weebill sketch --compressed-output`/`--compressed-database` write
   `.sylspc` samples and `.syldbc` databases (~55% smaller samples, ~30%+ smaller databases). Hashes
   are sorted, delta-encoded and Golomb–Rice coded, then wrapped in a zstd frame. `query`, `profile`,

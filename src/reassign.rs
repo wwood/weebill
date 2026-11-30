@@ -688,8 +688,9 @@ pub fn em_reassign(
 /// ambiguous: every one of its (unmasked) k-mers in the sample is also carried by
 /// that pool genome, as a counted, tracked or repeated k-mer, while it has k-mers of
 /// its own that the pool genome lacks and none of those is in the sample. The counts
-/// then fix only the pair's combined coverage. Which of the two the EM keeps is
-/// decided by its winner-take-all start (the higher pass-1 ANI), not by the data. A
+/// then fix only the pair's combined coverage. Which of the two is kept is decided by
+/// the higher pass-1 ANI (winner-take-all, or the EM's winner-take-all start), not by
+/// the data. A
 /// genome whose k-mers are all carried by the other (a subset in the sketch) is not
 /// listed: then the other's missing k-mers do count against it. Returned as indices
 /// into `pool`, in `pool` order; a genome is never its own partner.

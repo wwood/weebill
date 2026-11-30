@@ -4004,13 +4004,14 @@ fn test_em_requires_repeat_tracking_database() {
         .failure()
         .stderr(predicate::str::contains("requires --reassign em"));
 
-    // The extra columns appear under EM only, and winner-take-all gives the same
-    // profile from either format.
+    // Both modes report Shared_only_with, the mixture columns appear under EM only,
+    // and winner-take-all gives the same profile from either format.
     let wta2 = profile_tsv(&syl2, &sample, &[]);
     let wta3 = profile_tsv(&syl3, &sample, &[]);
     assert_eq!(wta2, wta3);
     assert_eq!(profile_tsv(&fasta_syl2, &sample, &[]), wta3);
-    assert_eq!(wta3[0].len(), 15);
+    assert_eq!(wta3[0][15], "Shared_only_with");
+    assert_eq!(wta3[0].len(), 16);
     let em = profile_tsv(&syl3, &sample, &["--reassign", "em"]);
     assert_eq!(em[0][15], "Shared_only_with");
     assert_eq!(em[0].len(), 16);
@@ -4134,8 +4135,8 @@ fn random_seq(n: usize, seed: u64) -> Vec<u8> {
 /// When every k-mer of a genome found in the sample is also in another candidate,
 /// and none of its own k-mers is, the counts cannot tell the two apart. Two
 /// genomes here share 3 Mbp of K-12 and each has 0.5 Mbp of its own; the reads come
-/// from the shared part only. Whichever genome the EM keeps, `Shared_only_with`
-/// names the other. Ordinary profiles report NA.
+/// from the shared part only. Whichever genome the EM or winner-take-all keeps,
+/// `Shared_only_with` names the other. Ordinary profiles report NA.
 #[serial]
 #[test]
 fn test_em_reports_shared_only_genomes() {
@@ -4163,15 +4164,16 @@ fn test_em_reports_shared_only_genomes() {
         .success();
     let _ = fs::remove_file(format!("{}/core5x.fq", dir));
     let db = em_db(dir, "ab", &[&a, &b]);
-    let rows = profile_tsv(
-        &db,
-        &format!("{}/core5x.fq.sylsp", dir),
-        &["--reassign", "em"],
-    );
-    assert_eq!(rows.len(), 2, "{:?}", rows);
-    let (kept, other) = if rows[1][1] == a { (&a, &b) } else { (&b, &a) };
-    assert_eq!(&rows[1][1], kept);
-    assert_eq!(&rows[1][15], other, "{:?}", rows);
+    for mode in ["em", "winner-take-all"] {
+        let rows = profile_tsv(
+            &db,
+            &format!("{}/core5x.fq.sylsp", dir),
+            &["--reassign", mode],
+        );
+        assert_eq!(rows.len(), 2, "{}: {:?}", mode, rows);
+        let other = if rows[1][1] == a { &b } else { &a };
+        assert_eq!(&rows[1][15], other, "{}: {:?}", mode, rows);
+    }
 
     // A genome with k-mers of its own in the sample is not ambiguous.
     let db = em_db(dir, "a_k12", &[&a, "./test_files/e.coli-K12.fasta.gz"]);
@@ -4183,14 +4185,16 @@ fn test_em_reports_shared_only_genomes() {
         .arg(dir)
         .assert()
         .success();
-    let rows = profile_tsv(
-        &db,
-        &format!("{}/o157_reads.fastq.gz.sylsp", dir),
-        &["--reassign", "em"],
-    );
-    assert!(rows.len() > 1);
-    for row in &rows[1..] {
-        assert_eq!(row[15], "NA", "{:?}", rows);
+    for mode in ["em", "winner-take-all"] {
+        let rows = profile_tsv(
+            &db,
+            &format!("{}/o157_reads.fastq.gz.sylsp", dir),
+            &["--reassign", mode],
+        );
+        assert!(rows.len() > 1);
+        for row in &rows[1..] {
+            assert_eq!(row[15], "NA", "{}: {:?}", mode, rows);
+        }
     }
 }
 
