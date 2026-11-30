@@ -20,9 +20,9 @@ use std::io::BufWriter;
 use std::path::Path;
 use std::sync::Mutex;
 
-/// Extra columns after `Contig_name` under `--reassign em`: `Shared_only_with`, then
-/// with `--detect-missing-relatives` the mixture fit.
-fn em_report_columns(report: &EmReport, mixture: bool) -> String {
+/// Extra `profile` columns after `Contig_name`: `Shared_only_with`, then with
+/// `--detect-missing-relatives` the mixture fit.
+fn reassign_report_columns(report: &ReassignReport, mixture: bool) -> String {
     let mut out = String::new();
     out.push('\t');
     if report.shared_only_with.is_empty() {
@@ -126,10 +126,10 @@ fn print_ani_result(
             ani_result.kmers_lost.unwrap(),
             ani_result.contig_name,
             ani_result
-                .em_report
+                .reassign_report
                 .as_ref()
-                .map(|r| em_report_columns(r, mixture))
-                .unwrap_or_default(),
+                .map(|r| reassign_report_columns(r, mixture))
+                .unwrap_or_else(|| reassign_report_columns(&ReassignReport::default(), mixture)),
         )
         .expect("Error writing to file");
     }
@@ -884,7 +884,6 @@ pub fn contain(mut args: ContainArgs, pseudotax_in: bool) {
         args.pseudotax,
         &mut out_writer.lock().unwrap(),
         args.estimate_unknown,
-        args.pseudotax && args.reassign == ReassignMode::Em,
         args.pseudotax && args.detect_missing_relatives,
     );
     // The per-sample profiling body: screen (if two-stage), compute per-genome
@@ -990,12 +989,18 @@ pub fn contain(mut args: ContainArgs, pseudotax_in: bool) {
                     }
                     ReassignMode::Em => em_profile_pass(&args, &stats_vec_seq, &sequence_sketch),
                 };
+                let pass1 = stats_vec_seq;
                 stats_vec_seq = derep_if_reassign_threshold(
-                    &stats_vec_seq,
+                    &pass1,
                     stats_vec_seq_2,
                     args.redundant_ani,
                     sequence_sketch.k,
                 );
+                // EM attaches its reports itself, from inside its survivor loop.
+                if args.reassign == ReassignMode::WinnerTakeAll {
+                    stats_vec_seq =
+                        add_reassign_reports(&args, &pass1, stats_vec_seq, None, &sequence_sketch);
+                }
                 //stats_vec_seq = stats_vec_seq_2.into_inner().unwrap();
                 estimate_true_cov(
                     &mut stats_vec_seq,
@@ -1254,7 +1259,7 @@ fn em_profile_pass<'a>(
             derep_if_reassign_threshold(pass1, results, args.redundant_ani, sequence_sketch.k);
         if results.len() == active.len() || results.is_empty() {
             // Nothing was filtered this round, so `results` lines up with `fits`.
-            return add_em_reports(args, pass1, results, &fits, sequence_sketch);
+            return add_reassign_reports(args, pass1, results, Some(&fits), sequence_sketch);
         }
         log::debug!(
             "EM round {}: {} of {} candidates dropped; re-running EM over the rest",
@@ -1271,26 +1276,32 @@ fn em_profile_pass<'a>(
     unreachable!()
 }
 
-/// Attach the `--reassign em` report columns to the final EM results (`fits`: their
-/// EM `(λ, π)`, in the same order): which pass-1 candidates make each genome's evidence
-/// ambiguous, and with `--detect-missing-relatives` the two-rate fit.
-fn add_em_reports<'a>(
+/// Attach the `profile` report columns to the final pseudotax results: which pass-1
+/// candidates make each genome's evidence ambiguous and, with
+/// `--detect-missing-relatives`, the two-rate fit. `em_fits` is `Some` under
+/// `--reassign em`: the results' EM `(λ, π)`, in the same order.
+fn add_reassign_reports<'a>(
     args: &ContainArgs,
     pass1: &[AniResult<'a>],
     mut results: Vec<AniResult<'a>>,
-    fits: &[(f64, f64)],
+    em_fits: Option<&[(f64, f64)]>,
     sequence_sketch: &SequencesSketch,
 ) -> Vec<AniResult<'a>> {
     let reported: Vec<&GenomeSketch> = results.iter().map(|r| r.genome_sketch).collect();
-    // The same mask as the EM's last round, which ran over exactly these genomes.
-    let mask = repeat_mask(reported.iter().copied());
+    // The k-mers each genome's estimate was made from: under EM, the same mask as its
+    // last round, which ran over exactly these genomes; winner-take-all masks nothing.
+    let mask = match em_fits {
+        Some(_) => repeat_mask(reported.iter().copied()),
+        None => Default::default(),
+    };
     let pool: Vec<&GenomeSketch> = pass1.iter().map(|r| r.genome_sketch).collect();
     let partners = shared_only_partners(&reported, &pool, &sequence_sketch.kmer_counts, &mask);
-    let mixtures = if args.detect_missing_relatives {
-        let params: Vec<(f64, f64)> = fits.iter().map(|&(l, p)| (p, l)).collect();
-        missing_relative_test(&reported, &params, &sequence_sketch.kmer_counts, &mask)
-    } else {
-        vec![None; results.len()]
+    let mixtures = match em_fits {
+        Some(fits) if args.detect_missing_relatives => {
+            let params: Vec<(f64, f64)> = fits.iter().map(|&(l, p)| (p, l)).collect();
+            missing_relative_test(&reported, &params, &sequence_sketch.kmer_counts, &mask)
+        }
+        _ => vec![None; results.len()],
     };
     for ((res, partners), mixture) in results.iter_mut().zip(partners).zip(mixtures) {
         let shared_only_with: Vec<String> = partners
@@ -1322,7 +1333,7 @@ fn add_em_reports<'a>(
                 m.llr
             );
         }
-        res.em_report = Some(EmReport {
+        res.reassign_report = Some(ReassignReport {
             shared_only_with,
             mixture,
         });
@@ -1545,7 +1556,7 @@ fn apply_unknown_from_tsv(
     const N_COLS: usize = 15;
     const SEQ_ABUND: usize = 3; // Sequence_abundance
     const COV: usize = 5; // Eff_cov (or True_cov)
-                          // `--reassign em` appends report columns after Contig_name; they pass through.
+                          // Report columns after Contig_name (`Shared_only_with`, ...) pass through.
     if cols.len() < N_COLS
         || cols[N_COLS - 1] != "Contig_name"
         || cols[0] != "Sample_file"
@@ -1777,7 +1788,6 @@ fn print_header(
     pseudotax: bool,
     writer: &mut Box<dyn Write + Send>,
     estimate_unknown: bool,
-    em: bool,
     mixture: bool,
 ) {
     if !pseudotax {
@@ -1793,8 +1803,7 @@ fn print_header(
             cov_head = "Eff_cov";
         }
         writeln!(writer,
-            "Sample_file\tGenome_file\tTaxonomic_abundance\tSequence_abundance\tAdjusted_ANI\t{}\tANI_5-95_percentile\tEff_lambda\tLambda_5-95_percentile\tMedian_cov\tMean_cov_geq1\tContainment_ind\tNaive_ANI\tkmers_reassigned\tContig_name{}{}", cov_head,
-            if em { "\tShared_only_with" } else { "" },
+            "Sample_file\tGenome_file\tTaxonomic_abundance\tSequence_abundance\tAdjusted_ANI\t{}\tANI_5-95_percentile\tEff_lambda\tLambda_5-95_percentile\tMedian_cov\tMean_cov_geq1\tContainment_ind\tNaive_ANI\tkmers_reassigned\tContig_name\tShared_only_with{}", cov_head,
             if mixture { "\tMixture_LLR\tMixture_rates\tMixture_high_fraction\tMissing_relative" } else { "" },
             ).expect("Error writing to file.");
     }
@@ -2126,7 +2135,7 @@ fn result_from_covs<'a>(
         seq_abund: None,
         kmers_lost,
         kmers_masked_contained: masked.1,
-        em_report: None,
+        reassign_report: None,
     })
 }
 

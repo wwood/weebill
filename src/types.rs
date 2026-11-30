@@ -233,17 +233,18 @@ pub struct AniResult<'a> {
     /// them as a repeat. They are not "lost" to reassignment, so the redundancy
     /// filter does not count them.
     pub kmers_masked_contained: usize,
-    /// `--reassign em` only: the extra per-genome report columns.
-    pub em_report: Option<EmReport>,
+    /// `profile` only: the extra per-genome report columns after `Contig_name`.
+    pub reassign_report: Option<ReassignReport>,
 }
 
-/// Per-genome diagnostics printed after the standard columns under `--reassign em`.
+/// Per-genome diagnostics printed after the standard `profile` columns.
 #[derive(Debug, PartialEq, Default)]
-pub struct EmReport {
+pub struct ReassignReport {
     /// Genomes (file names) that carry every k-mer of this genome found in the sample,
     /// while none of this genome's own k-mers was found: the data cannot tell the two
     /// apart (see `reassign::shared_only_partners`).
     pub shared_only_with: Vec<String>,
-    /// `--detect-missing-relatives`: the two-rate fit (None when not attempted).
+    /// `--reassign em --detect-missing-relatives`: the two-rate fit (None when not
+    /// attempted).
     pub mixture: Option<crate::reassign::MixtureFit>,
 }
