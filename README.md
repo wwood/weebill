@@ -16,6 +16,8 @@ Weebill is currently in development and is experimental. Efforts are made to con
   - [From reads to a profile (two-stage)](#from-reads-to-a-profile-two-stage)
   - [Pre-sketching samples](#pre-sketching-samples)
   - [Adding genomes to a `.syl2db`](#adding-genomes-to-a-syl2db)
+  - [Assembled transcriptomes as database entries](#assembled-transcriptomes-as-database-entries)
+  - [Sharding a `.syl2db` for container images](#sharding-a-syl2db-for-container-images)
   - [Pooling samples with `profile --merge`](#pooling-samples-with-profile---merge)
   - [Reference-delta samples with `profile --reference`](#reference-delta-samples-with-profile---reference)
 - [Changes in the weebill fork](#changes-in-the-weebill-fork)
@@ -173,6 +175,53 @@ file name, so re-adding one is an error (`--skip-existing` ignores those already
 in-place updates go through a temp file and a rename so an interrupted run leaves the original
 database intact.
 
+### Assembled transcriptomes as database entries
+
+An assembled transcriptome (e.g. from Trinity) usually holds several splice variants, alleles or
+fragments of each locus, so much of its sequence appears more than once. Sketched as a genome
+(`-g`), every k-mer seen more than once counts as a repeat: it is left out of the counted k-mers
+and, in a `.syl3db`, masked out of other genomes' `--reassign em` coverage fits. For a
+transcriptome, that drops most of the shared exons. Give transcriptomes with `--transcriptomes`
+(or a list file with `--tl`) instead, to `sketch`, `db-convert` or `db-add`. Each file is then one
+database entry in which every k-mer is taken to be single-copy: a k-mer seen in several
+transcripts is kept once, and no repeats are recorded. The entry's size is its total length
+scaled by its ratio of distinct to total sampled k-mers, an estimate of its non-redundant
+sequence. Genomes and transcriptomes can be mixed in one database:
+
+```sh
+weebill db-convert -g genomes/*.fna.gz --transcriptomes transcriptomes/*.fa -o db   # -> db.syl2db
+weebill db-add -D db.syl2db --transcriptomes more_transcriptomes/*.fa
+```
+
+Coverage and ANI still assume the database entry is covered evenly. That holds for DNA reads from
+the organism, which cover its exons evenly. It does not hold for metatranscriptome reads, whose
+coverage follows expression, so `Eff_cov`, the ANI correction and abundances are unreliable there.
+Repeats within a single transcript are also treated as single-copy. The choice is made when the
+FASTA is sketched; sketching the same file again from FASTA later (`profile`/`query` given FASTA
+with `-g`, or a `.syldb` densified from its FASTA) treats it as a genome.
+
+### Sharding a `.syl2db` for container images
+
+A large two-stage database is a single big file, which is awkward to ship in a container image
+whose registry limits layer sizes. `db-convert --sharded SIZE` splits an existing `.syl2db` (or
+`.syl3db`) into a directory of files, none larger than `SIZE` (binary units: `5G` = 5 × 1024³
+bytes), each of which can go in a layer of its own:
+
+```sh
+weebill db-convert --sharded 5G gtdb.syl2db -o gtdb_sharded
+weebill profile gtdb_sharded/ sampleA.sylsp > profile.tsv   # same profile as gtdb.syl2db
+```
+
+The directory holds a `CONTENTS.json` (format, and every file's size and checksum), a `main.bin`
+(the stage-1 screen index and genome metadata), and the genomes' dense blocks copied verbatim into
+`dense.NNNN.bin` shards. Small genomes, which `profile` reads back whenever the database is opened
+(`--screen-small-genomes`), are kept together in their own `small_genomes.NNNN.bin` shard(s) so
+they come back in a few sequential reads. Pass the directory wherever the database file went
+(`profile`, `inspect`, which verifies every file's checksum, and `db-add -o`). A block cannot be
+split, so if any genome's dense block or `main.bin` alone is larger than `SIZE`, `db-convert`
+exits with an error before writing anything. To grow a sharded database, `db-add -o` it to a
+single file and re-shard that.
+
 ### Pooling samples with `profile --merge`
 
 `--merge` combines several read inputs — any mix of pre-sketched samples and raw reads — into a
@@ -243,9 +292,10 @@ The binary is installed as `weebill`. Weebill changes:
   inflating the winner's coverage and starving a co-occurring relative (e.g. E. coli + E.
   fergusonii) of the k-mers it shares. The default is still `winner-take-all`. It needs a `.syl3db`:
   a `.syl2db` that also records each genome's repeated k-mers, so they can be kept out of other
-  genomes' coverage fits. Build one from FASTA with `weebill db-convert -g genomes/*.fna.gz -o db`
-  (or `--gl list.txt`), which writes `db.syl3db`. Upstream sylph cannot read a `.syl3db`, hence the
-  separate suffix; name the output `db.syl2db` for a sylph-compatible database without repeats.
+  genomes' coverage fits. Build one from FASTA with
+  `weebill db-convert -g genomes/*.fna.gz -o db.syl3db` (or `--gl list.txt`). Upstream sylph cannot
+  read a `.syl3db`, hence the separate suffix; `db-convert` writes a sylph-compatible `.syl2db`
+  (without repeats) unless the output name ends in `.syl3db`.
   `--detect-missing-relatives` adds a test for a relative in the sample
   but missing from the database: it fits two coverage rates to the genome's k-mers that no other
   reported genome carries, and reports the rates (low = the genome's own coverage, high - low = the

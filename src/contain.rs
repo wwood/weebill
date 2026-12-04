@@ -545,7 +545,10 @@ pub fn contain(mut args: ContainArgs, pseudotax_in: bool) {
             sample_sketch_good_suffix = true;
         }
 
-        if file.ends_with(TWO_STAGE_DB_SUFFIX) || file.ends_with(REPEAT_DB_SUFFIX) {
+        if file.ends_with(TWO_STAGE_DB_SUFFIX)
+            || file.ends_with(REPEAT_DB_SUFFIX)
+            || crate::sharded_db::is_sharded_dir(file)
+        {
             two_stage_db_files.push(file);
         } else if genome_sketch_good_suffix {
             genome_sketch_files.push(file);

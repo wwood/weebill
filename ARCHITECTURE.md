@@ -29,6 +29,7 @@ Start here when reading the code:
 | `refdelta/sketch_compress.rs` | Compression of sample sketches into `.sylspr` | `RefCompressTelemetry`, `compress_seq`, `encode_subset`, `find_error_kmers`, `run_ref_compress` |
 | `refdelta/sketch_decompress.rs` | Decompression of `.sylspr` back to sample sketches | `decompress_seq`, `decompress_seq_with_meta`, `decode_subset` |
 | `twostage_db.rs` | Two-stage seekable genome database (`.syl2db`) | `TwoStageDb`, `DbBuilder`, `run_db_convert`, `run_db_add` |
+| `sharded_db.rs` | A `.syl2db`/`.syl3db` split into a directory of size-capped files (`db-convert --sharded`), opened as a `TwoStageDb` | `write_sharded`, `open_dir`, `is_sharded_dir`, `ShardSet` |
 | `merge.rs` | Merge multiple sample sketches into one | `merge` |
 | `checksum.rs` | Whole-file XXH64 checksums for the seekable databases (`.sylref`, `.syl2db`) | `hash_reader`, `HashingWriter` |
 | `inspect.rs` | YAML metadata inspection of sketch files; verifies every format's checksum | `inspect` |
@@ -76,6 +77,14 @@ body is never held in RAM) and patches the header's checksum and section
 offsets at the end. Both `db-convert` and `db-add` build through it; `db-add`
 copies existing blocks in verbatim via `push_encoded` and rebuilds only the
 stage-1 index, whose pooled MPHF cannot take new keys.
+
+A **sharded** database (`sharded_db`) is a `.syl2db`/`.syl3db` split into a
+directory so no file exceeds a size limit (container image layers): a
+`CONTENTS.json` manifest, a `main.bin` with the screen index, footer and a
+per-genome (shard, offset, length) table, and the dense blocks copied verbatim
+into shards, small genomes first in their own. Genome ids and the index are
+unchanged; `open_file` on a directory gives a `TwoStageDb` whose `DenseData`
+backing is the shard set, so everything downstream is format-agnostic.
 
 ### Data flow: build time
 

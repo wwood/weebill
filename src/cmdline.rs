@@ -49,7 +49,7 @@ pub enum Mode {
     ///Compress sample sketches against a reference DB (.sylsp -> .sylspr), or --decompress to reverse.
     #[clap(arg_required_else_help = true, display_order = 6)]
     RefCompress(RefCompressArgs),
-    ///Convert a standard database (.syldb), or genome FASTA files, into a two-stage seekable database for `profile --two-stage`: a .syl2db (sylph-compatible), or from FASTA a repeat-tracking .syl3db (needed by `profile --reassign em`).
+    ///Convert a standard database (.syldb), or genome FASTA files, into a two-stage seekable database for `profile --two-stage`: a .syl2db (sylph-compatible; the default), or, when -o ends in .syl3db, from FASTA a repeat-tracking .syl3db (needed by `profile --reassign em`).
     // `convert-db-two-screen` is what upstream sylph calls this, kept as a hidden alias
     // so a command line written for either tool runs on both.
     #[clap(
@@ -83,6 +83,12 @@ pub struct DbAddArgs {
         help = "Genomes in fasta format, sketched here at the existing database's -c and -k"
     )]
     pub genomes: Vec<String>,
+    #[clap(
+        multiple = true,
+        long = "transcriptomes",
+        help = "Assembled transcriptomes in fasta format, sketched here at the existing database's -c and -k, every k-mer taken to be single-copy (see `db-convert --transcriptomes`)"
+    )]
+    pub transcriptomes: Vec<String>,
     #[clap(
         short = 'o',
         long = "output",
@@ -133,7 +139,7 @@ pub struct DbConvertArgs {
         short = 'g',
         long = "genomes",
         help_heading = "GENOME INPUT",
-        help = "Genomes in fasta format, sketched here. When every genome comes from FASTA, the database can be a .syl3db, which also records each genome's repeated k-mers, as `profile --reassign em` and --detect-missing-relatives require (see -o)."
+        help = "Genomes in fasta format, sketched here. When every genome comes from FASTA, the database can be a .syl3db (-o ending in .syl3db), which also records each genome's repeated k-mers, as `profile --reassign em` and --detect-missing-relatives require."
     )]
     pub genomes: Vec<String>,
     #[clap(
@@ -142,6 +148,19 @@ pub struct DbConvertArgs {
         help = "Newline delimited file of genome fastas, as for -g"
     )]
     pub list_genomes: Option<String>,
+    #[clap(
+        multiple = true,
+        long = "transcriptomes",
+        help_heading = "GENOME INPUT",
+        help = "Assembled transcriptomes in fasta format, each sketched as one database entry like a genome, except that every k-mer is taken to be single-copy: splice variants of one locus share sequence, so a k-mer seen in several transcripts is kept (once) rather than dropped as a repeat, and no repeats are recorded. The entry's size is its total length scaled by its distinct/total sampled k-mer ratio, an estimate of its non-redundant sequence. Can be mixed with -g genomes, including in a .syl3db (see -o)."
+    )]
+    pub transcriptomes: Vec<String>,
+    #[clap(
+        long = "tl",
+        help_heading = "GENOME INPUT",
+        help = "Newline delimited file of transcriptome fastas, as for --transcriptomes"
+    )]
+    pub list_transcriptomes: Option<String>,
     #[clap(
         short,
         default_value_t = 31,
@@ -166,9 +185,16 @@ pub struct DbConvertArgs {
     #[clap(
         short = 'o',
         long = "output",
-        help = "Output two-stage database name. Ending it in .syl2db writes a sylph-compatible database; .syl3db writes one that also records each genome's repeated k-mers, as `profile --reassign em` requires, and needs every genome given as FASTA (-g/--gl). Otherwise .syl3db is appended when every genome came from FASTA, and .syl2db when not."
+        help = "Output two-stage database name. A sylph-compatible .syl2db is written by default (.syl2db appended unless the name already ends in it). Ending the name in .syl3db instead writes one that also records each genome's repeated k-mers, as `profile --reassign em` requires; that needs every genome given as FASTA (-g/--gl/--transcriptomes/--tl). With --sharded, the output directory, used as given."
     )]
     pub output: String,
+    #[clap(
+        long = "sharded",
+        value_name = "SIZE",
+        conflicts_with_all = &["genomes", "list-genomes", "transcriptomes", "list-transcriptomes"],
+        help = "Instead of building a database, split an existing one (a single .syl2db or .syl3db given as the input) into a directory (-o) of files none larger than SIZE, e.g. 5G (binary units: K, M, G, T = 1024^1..4 bytes), so it fits in container image layers. The directory holds a CONTENTS.json, a main file (stage-1 screen index and genome metadata), and the genomes' dense blocks in shards, small genomes together in their own shard(s) so they are read in one go when the database is opened. Give the directory to `profile` and `inspect` in place of the database file; profiles are identical. Exits with an error, before writing anything, if some genome's dense block or the main file alone is larger than SIZE."
+    )]
+    pub sharded: Option<String>,
     #[clap(long="screen-c", default_value_t = SCREEN_C_DEFAULT, help = "Subsampling rate -c of the small in-memory stage-1 SCREEN index (the bincoded sparse hashes). Must be >= the database -c. A coarser (larger) value gives a smaller/faster screen index. The dense per-genome blocks always keep every k-mer at the database -c.")]
     pub screen_c: usize,
     #[clap(long="small-genome-screen", arg_enum, default_value_t = SmallGenomeMode::Profile, help = "How genomes too small to reach --min-sparse-kmers screen k-mers at --screen-c (viruses, plasmids, short contigs) are handled. `profile` (default) and `none`: no floor is stored, so the stage-1 index stays small and fast however many small genomes there are; `profile` screens them reader-side instead, by reading their smallest dense k-mers back out of the database when it is opened (see `profile --screen-small-genomes`). `loosen`: give each its --min-sparse-kmers smallest k-mers and widen the whole index to the densest rate any genome needed, which slows the screen of every sample (upstream sylph's behaviour).")]
@@ -439,6 +465,19 @@ pub struct SketchArgs {
         help = "Genomes in fasta format"
     )]
     pub genomes: Option<Vec<String>>,
+    #[clap(
+        multiple = true,
+        long = "transcriptomes",
+        help_heading = "GENOME INPUT",
+        help = "Assembled transcriptomes in fasta format, each sketched as one database entry like a genome, except that every k-mer is taken to be single-copy: splice variants of one locus share sequence, so a k-mer seen in several transcripts is kept (once) rather than dropped as a repeat, and no repeats are recorded. The entry's size is its total length scaled by its distinct/total sampled k-mer ratio, an estimate of its non-redundant sequence."
+    )]
+    pub transcriptomes: Option<Vec<String>>,
+    #[clap(
+        long = "tl",
+        help_heading = "GENOME INPUT",
+        help = "Newline delimited file; inputs assumed transcriptomes (see --transcriptomes)"
+    )]
+    pub list_transcriptomes: Option<String>,
     #[clap(
         short,
         long = "list",
@@ -799,7 +838,7 @@ pub struct ContainArgs {
     #[clap(
         long = "detect-missing-relatives",
         help_heading = "ALGORITHM",
-        help = "With --reassign em: test each reported genome for a relative that is in the sample but missing from the database. Fits one and two Poisson rates to the counts of the genome's k-mers that no other reported genome carries; a missing relative adds its coverage to the k-mers it shares, giving a second, higher rate. Adds columns Mixture_LLR, Mixture_rates (low,high: when flagged, low is the genome's own coverage and high-low the relative's), Mixture_high_fraction (fraction of those k-mers at the high rate) and Missing_relative (yes/no; NA when there are too few k-mers or the coverage is too low, roughly below 0.5x). Strains above ~99.8% ANI and heterozygous or repeat-rich eukaryotes are not reliably called. Requires a .syl3db (db-convert -g)."
+        help = "With --reassign em: test each reported genome for a relative that is in the sample but missing from the database. Fits one and two Poisson rates to the counts of the genome's k-mers that no other reported genome carries; a missing relative adds its coverage to the k-mers it shares, giving a second, higher rate. Adds columns Mixture_LLR, Mixture_rates (low,high: when flagged, low is the genome's own coverage and high-low the relative's), Mixture_high_fraction (fraction of those k-mers at the high rate) and Missing_relative (yes/no; NA when there are too few k-mers or the coverage is too low, roughly below 0.5x). Strains above ~99.8% ANI and heterozygous or repeat-rich eukaryotes are not reliably called. Requires a .syl3db (db-convert -g ... -o db.syl3db)."
     )]
     pub detect_missing_relatives: bool,
 
