@@ -100,6 +100,10 @@ struct SeekableDatabaseInspect {
     /// `.syl3db`), as `profile --reassign em` requires.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tracks_repeats: Option<bool>,
+    /// Present (and true) only for a sharded database directory (`db-convert
+    /// --sharded`), whose `checksum` covers each of its files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharded: Option<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -175,11 +179,12 @@ pub fn inspect(args: InspectArgs) {
         } else if file.ends_with(REF_DB_SUFFIX)
             || file.ends_with(TWO_STAGE_DB_SUFFIX)
             || file.ends_with(REPEAT_DB_SUFFIX)
+            || crate::sharded_db::is_sharded_dir(file)
         {
             seekable_db_files.push(file);
         } else {
             warn!(
-                "{} is not a .sylsp/.syldb, .sylref, .syl2db or .syl3db file. Skipping...",
+                "{} is not a .sylsp/.syldb, .sylref, .syl2db or .syl3db file, or a sharded database directory. Skipping...",
                 &file
             );
         }
@@ -247,6 +252,7 @@ fn get_seekable_db_inspect(path: &String) -> SeekableDatabaseInspect {
             stores_genome_sequences: Some(idx.has_genome_seqs()),
             version: None,
             tracks_repeats: None,
+            sharded: None,
         }
     } else {
         let db = crate::twostage_db::open_file(path).unwrap_or_else(|e| fatal(e));
@@ -273,6 +279,7 @@ fn get_seekable_db_inspect(path: &String) -> SeekableDatabaseInspect {
             stores_genome_sequences: None,
             version: Some(db.version()),
             tracks_repeats: Some(db.tracks_repeats()),
+            sharded: db.is_sharded().then_some(true),
         }
     }
 }

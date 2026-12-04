@@ -1124,6 +1124,147 @@ fn test_two_stage_db_convert_and_profile() {
         .failure();
 }
 
+/// `db-convert --sharded` splits a .syl2db into a directory of files none larger than
+/// the limit, which `profile` and `inspect` read in place of the file, profiling
+/// identically. A limit that some genome's block cannot fit under fails up front.
+#[serial]
+#[test]
+fn test_db_convert_sharded() {
+    let dir = "./tests/results/sharded_db";
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).unwrap();
+
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("sketch")
+        .arg("-c")
+        .arg("50")
+        .arg("./test_files/e.coli-EC590.fasta.gz")
+        .arg("./test_files/e.coli-o157.fasta.gz")
+        .arg("./test_files/e.coli-K12.fasta.gz")
+        .arg("-o")
+        .arg(format!("{}/db", dir))
+        .assert()
+        .success();
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("sketch")
+        .arg("-c")
+        .arg("50")
+        .arg("./test_files/o157_reads.fastq.gz")
+        .arg("-d")
+        .arg(dir)
+        .assert()
+        .success();
+    let sample = format!("{}/o157_reads.fastq.gz.sylsp", dir);
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("db-convert")
+        .arg(format!("{}/db.syldb", dir))
+        .arg("-o")
+        .arg(format!("{}/db.syl2db", dir))
+        .assert()
+        .success();
+    let db = format!("{}/db.syl2db", dir);
+
+    // 600 KiB: each genome's ~500 kB dense block needs a shard of its own.
+    let sharded = format!("{}/db_sharded", dir);
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("db-convert")
+        .arg("--sharded")
+        .arg("600K")
+        .arg(&db)
+        .arg("-o")
+        .arg(&sharded)
+        .assert()
+        .success();
+    let mut names: Vec<String> = fs::read_dir(&sharded)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            assert!(
+                e.metadata().unwrap().len() <= 600 * 1024,
+                "{:?} is over the limit",
+                e.path()
+            );
+            e.file_name().into_string().unwrap()
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "CONTENTS.json",
+            "dense.0000.bin",
+            "dense.0001.bin",
+            "dense.0002.bin",
+            "main.bin"
+        ]
+    );
+    let contents = fs::read_to_string(format!("{}/CONTENTS.json", sharded)).unwrap();
+    assert!(contents.contains("\"database_format\": \".syl2db\""));
+    assert!(contents.contains("\"max_file_size\": 614400"));
+
+    let profile = |db: &str| -> String {
+        let out = Command::cargo_bin("weebill")
+            .unwrap()
+            .arg("profile")
+            .arg(db)
+            .arg(&sample)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let from_file = profile(&db);
+    assert!(from_file.contains("e.coli-o157.fasta.gz"));
+    assert_eq!(profile(&sharded), from_file);
+
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("inspect")
+        .arg(&sharded)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("checksum: ok"))
+        .stdout(predicate::str::contains("sharded: true"))
+        .stdout(predicate::str::contains("num_genomes: 3"));
+
+    // Too small for any genome's block: refused, and nothing written.
+    let too_small = format!("{}/too_small", dir);
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("db-convert")
+        .arg("--sharded")
+        .arg("100K")
+        .arg(&db)
+        .arg("-o")
+        .arg(&too_small)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "larger than the 102400-byte limit",
+        ));
+    assert!(!Path::new(&too_small).exists());
+
+    // Only an existing two-stage database can be sharded.
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("db-convert")
+        .arg("--sharded")
+        .arg("5G")
+        .arg(format!("{}/db.syldb", dir))
+        .arg("-o")
+        .arg(&too_small)
+        .assert()
+        .failure();
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("db-convert")
+        .arg("--sharded")
+        .arg("5G")
+        .arg("-g")
+        .arg("./test_files/e.coli-K12.fasta.gz")
+        .arg("-o")
+        .arg(&too_small)
+        .assert()
+        .failure();
+    assert!(!Path::new(&too_small).exists());
+}
+
 /// `--small-genome-screen loosen` (floor stored in the index) and `none` (the default)
 /// with the reader-side `--screen-small-genomes` are different storage for the same
 /// stage-1 screen, so they must profile identically. A deliberately coarse
@@ -3439,7 +3580,7 @@ fn em_db(dir: &str, name: &str, genomes: &[&str]) -> String {
         .arg("-g")
         .args(genomes)
         .arg("-o")
-        .arg(format!("{}/{}", dir, name))
+        .arg(format!("{}/{}.syl3db", dir, name))
         .assert()
         .success();
     let out = format!("{}/{}.syl3db", dir, name);
@@ -3897,8 +4038,8 @@ fn inspect_yaml(file: &str) -> String {
 
 /// `--reassign em` (and `--detect-missing-relatives`) only run on a `.syl3db`, which
 /// records each genome's repeated k-mers and so is a separate format from sylph's
-/// `.syl2db`. `db-convert -g` writes one by default; a `.syldb` input gives a `.syl2db`,
-/// as does asking for one by name. `db-add` keeps a database's format, refusing a
+/// `.syl2db`. `db-convert` writes a `.syl2db` by default, from FASTA or a `.syldb`, and
+/// a `.syl3db` only when the output is named for one (and every genome is FASTA). `db-add` keeps a database's format, refusing a
 /// `.syldb` genome (whose repeats are unknown) for a `.syl3db` and an output named for
 /// the other format.
 #[serial]
@@ -3927,7 +4068,7 @@ fn test_em_requires_repeat_tracking_database() {
     let plain = format!("{}/plain.syldb", dir);
     let magic = |p: &str| fs::read(p).unwrap()[0..5].to_vec();
 
-    // A .syl2db from a .syldb; a .syl3db from FASTA, unless a .syl2db is asked for.
+    // A .syl2db by default, from a .syldb or FASTA; a .syl3db from FASTA when asked for.
     let mut cmd = Command::cargo_bin("weebill").unwrap();
     cmd.arg("db-convert")
         .arg(&plain)
@@ -3935,9 +4076,7 @@ fn test_em_requires_repeat_tracking_database() {
         .arg(format!("{}/from_syldb", dir))
         .assert()
         .success()
-        .stderr(predicate::str::contains(
-            "cannot be used with `profile --reassign em`",
-        ));
+        .stderr(predicate::str::contains("`profile --reassign em` needs"));
     let syl2 = format!("{}/from_syldb.syl2db", dir);
     let syl3 = em_db(dir, "rep", &[k12, o157]);
     assert_eq!(magic(&syl2), b"SY2D\x03");
@@ -3965,12 +4104,23 @@ fn test_em_requires_repeat_tracking_database() {
         .arg(k12)
         .arg(o157)
         .arg("-o")
-        .arg(format!("{}/fasta.syl2db", dir))
+        .arg(format!("{}/fasta", dir))
         .assert()
         .success();
     let fasta_syl2 = format!("{}/fasta.syl2db", dir);
     assert_eq!(magic(&fasta_syl2), b"SY2D\x03");
-    assert!(!Path::new(&format!("{}/fasta.syl2db.syl3db", dir)).exists());
+    assert!(!Path::new(&format!("{}/fasta.syl3db", dir)).exists());
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("db-convert")
+        .arg("-g")
+        .arg(k12)
+        .arg(o157)
+        .arg("-o")
+        .arg(format!("{}/named.syl2db", dir))
+        .assert()
+        .success();
+    assert_eq!(magic(&format!("{}/named.syl2db", dir)), b"SY2D\x03");
+    assert!(!Path::new(&format!("{}/named.syl2db.syl2db", dir)).exists());
     // A .syl3db cannot be made from a .syldb.
     let mut cmd = Command::cargo_bin("weebill").unwrap();
     cmd.arg("db-convert")
@@ -4257,4 +4407,166 @@ fn test_em_detect_missing_relatives() {
             assert!(f(&r[16]) < 30., "{:?}", r);
         }
     }
+}
+
+/// Parse `inspect` YAML of a `.syldb` into (genome_kmers_num, genome_size) per entry.
+fn syldb_kmers_and_sizes(file: &str) -> Vec<(usize, usize)> {
+    let y = inspect_yaml(file);
+    let field = |key: &str| -> Vec<usize> {
+        y.lines()
+            .filter_map(|l| l.trim().strip_prefix(key))
+            .map(|v| v.trim().parse().unwrap())
+            .collect()
+    };
+    field("genome_kmers_num:")
+        .into_iter()
+        .zip(field("genome_size:"))
+        .collect()
+}
+
+/// `--transcriptomes`: an assembled transcriptome whose splice variants share exons.
+/// Sketched as a genome, a k-mer in several isoforms is a repeat and dropped, so
+/// almost nothing is left; as a transcriptome every distinct k-mer is kept once, the
+/// size is the non-redundant length, and reads from the genes profile at the right
+/// coverage and ANI, through `sketch`, `db-convert` (a .syl2db by default and a .syl3db
+/// for `--reassign em`) and `db-add`.
+#[serial]
+#[test]
+fn test_transcriptome_database() {
+    use std::io::Write;
+    let dir = "./tests/results/transcriptome";
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).unwrap();
+    // 40 genes of 4 exons x 3 kbp; three isoforms each: all exons, skip exon 2, skip
+    // exon 3. Exons 1 and 4 are in all three isoforms, 2 and 3 in two.
+    let (n_genes, exon_len) = (40, 3000);
+    let tx = format!("{}/tx.fasta", dir);
+    let genes = format!("{}/genes.fasta.gz", dir);
+    let mut w = std::io::BufWriter::new(fs::File::create(&tx).unwrap());
+    let mut all_genes = vec![];
+    for g in 0..n_genes {
+        let ex: Vec<Vec<u8>> = (0..4)
+            .map(|e| random_seq(exon_len, 1000 + 4 * g as u64 + e))
+            .collect();
+        for (i, iso) in [[0, 1, 2, 3].as_slice(), &[0, 2, 3], &[0, 1, 3]]
+            .iter()
+            .enumerate()
+        {
+            writeln!(w, ">gene{}_iso{}", g, i).unwrap();
+            let s: Vec<u8> = iso.iter().flat_map(|&e| ex[e].clone()).collect();
+            w.write_all(&s).unwrap();
+            w.write_all(b"\n").unwrap();
+        }
+        all_genes.extend(ex.concat());
+    }
+    drop(w);
+    let distinct_len = n_genes * 4 * exon_len;
+    write_gz_fasta(&genes, "genes", &all_genes);
+
+    // `sketch`: genome vs transcriptome treatment of the same FASTA.
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("sketch")
+        .arg("-g")
+        .arg(&tx)
+        .arg("-o")
+        .arg(format!("{}/as_genome", dir))
+        .assert()
+        .success();
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("sketch")
+        .arg("--transcriptomes")
+        .arg(&tx)
+        .arg("-o")
+        .arg(format!("{}/as_tx", dir))
+        .assert()
+        .success();
+    let (g_kmers, g_size) = syldb_kmers_and_sizes(&format!("{}/as_genome.syldb", dir))[0];
+    let (t_kmers, t_size) = syldb_kmers_and_sizes(&format!("{}/as_tx.syldb", dir))[0];
+    let expected_kmers = distinct_len / 200;
+    assert!(
+        t_kmers as f64 > 0.8 * expected_kmers as f64 && t_kmers < 2 * expected_kmers,
+        "transcriptome kept {} k-mers, expected ~{}",
+        t_kmers,
+        expected_kmers
+    );
+    assert!(
+        g_kmers * 10 < t_kmers,
+        "genome {} vs tx {}",
+        g_kmers,
+        t_kmers
+    );
+    assert_eq!(g_size, 3 * distinct_len - 2 * n_genes * exon_len);
+    let rel = t_size as f64 / distinct_len as f64;
+    assert!((0.9..1.1).contains(&rel), "transcriptome size {}", t_size);
+
+    // `db-convert --transcriptomes` gives a .syl3db; profile 10x reads from the genes.
+    simulate_reads(
+        &format!("{}/genes10x.fq", dir),
+        &[(genes.as_str(), 10.)],
+        91,
+    );
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("sketch")
+        .arg("-r")
+        .arg(format!("{}/genes10x.fq", dir))
+        .arg("-d")
+        .arg(dir)
+        .assert()
+        .success();
+    let _ = fs::remove_file(format!("{}/genes10x.fq", dir));
+    let sample = format!("{}/genes10x.fq.sylsp", dir);
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("db-convert")
+        .arg("--transcriptomes")
+        .arg(&tx)
+        .arg("-o")
+        .arg(format!("{}/tx.syl3db", dir))
+        .assert()
+        .success();
+    let db = format!("{}/tx.syl3db", dir);
+    assert!(Path::new(&db).exists());
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("db-convert")
+        .arg("--transcriptomes")
+        .arg(&tx)
+        .arg("-o")
+        .arg(format!("{}/tx", dir))
+        .assert()
+        .success();
+    let db2 = format!("{}/tx.syl2db", dir);
+    for (db, mode) in [
+        (&db, "em"),
+        (&db, "winner-take-all"),
+        (&db2, "winner-take-all"),
+    ] {
+        let rows = profile_tsv(db, &sample, &["--reassign", mode]);
+        assert_eq!(rows.len(), 2, "{}: {:?}", mode, rows);
+        let ani: f64 = rows[1][4].parse().unwrap();
+        let cov: f64 = rows[1][5].parse().unwrap();
+        assert!(ani > 99.5, "{}: {:?}", mode, rows);
+        // 10x read coverage is ~8x k-mer coverage for 150 bp reads, k = 31.
+        assert!((6.5..9.5).contains(&cov), "{}: {:?}", mode, rows);
+    }
+
+    // `db-add --transcriptomes` to a genome database.
+    let base = em_db(dir, "k12", &["./test_files/e.coli-K12.fasta.gz"]);
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("db-add")
+        .arg("-D")
+        .arg(&base)
+        .arg("--transcriptomes")
+        .arg(&tx)
+        .arg("-o")
+        .arg(format!("{}/k12_tx", dir))
+        .assert()
+        .success();
+    let rows = profile_tsv(
+        &format!("{}/k12_tx.syl3db", dir),
+        &sample,
+        &["--reassign", "em"],
+    );
+    assert_eq!(rows.len(), 2, "{:?}", rows);
+    assert_eq!(rows[1][1], tx);
+    let cov: f64 = rows[1][5].parse().unwrap();
+    assert!((6.5..9.5).contains(&cov), "{:?}", rows);
 }

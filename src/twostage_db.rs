@@ -56,7 +56,9 @@
 //! suffix rather than a `.syl2db` version; the header is otherwise laid out as for
 //! `.syl2db` version 3, and the index and footer are unchanged. Repeats can only be
 //! found from sequence, which a `.syldb` does not keep, so a `.syl3db` is built from
-//! FASTA (`db-convert -g`), and only when every genome in it was.
+//! FASTA (`db-convert -g ... -o db.syl3db`), and only when every genome in it was; it
+//! is only written when asked for by name, since `db-convert` writes a `.syl2db` by
+//! default.
 //!
 //! ## Adding genomes
 //!
@@ -89,6 +91,7 @@
 
 use crate::cmdline::{DbAddArgs, DbConvertArgs};
 use crate::constants::*;
+use crate::sketch::SeqKind;
 use crate::types::*;
 use boomphf::Mphf;
 use fxhash::{FxHashMap, FxHashSet};
@@ -564,7 +567,7 @@ impl ScreenIndex {
     }
 
     /// Serialize the index into `out` (raw little-endian blocks).
-    fn write_to_vec(&self, out: &mut Vec<u8>) -> io::Result<()> {
+    pub(crate) fn write_to_vec(&self, out: &mut Vec<u8>) -> io::Result<()> {
         let mphf_bytes = bincode::serialize(&self.mphf).map_err(io::Error::other)?;
         write_uvarint(out, mphf_bytes.len() as u64);
         out.extend_from_slice(&mphf_bytes);
@@ -588,7 +591,7 @@ impl ScreenIndex {
 
     /// Parse an index block produced by `write_to_vec`. `screen_c`/`k` come from
     /// the footer (not duplicated in the block).
-    fn read(mut r: &[u8], screen_c: usize, k: usize) -> io::Result<ScreenIndex> {
+    pub(crate) fn read(mut r: &[u8], screen_c: usize, k: usize) -> io::Result<ScreenIndex> {
         let mphf_len = read_uvarint(&mut r)? as usize;
         let mut mphf_bytes = vec![0u8; mphf_len];
         r.read_exact(&mut mphf_bytes)?;
@@ -1003,9 +1006,12 @@ pub fn write_two_stage_db<W: Write + Seek>(
 ///     lock; only the touched block bytes (plus reclaimable OS page cache) cost
 ///     memory, so RSS stays low. This is the path used for `.syl2db` files.
 ///   * `Owned` - whole file in memory; for in-memory readers / tests.
+///   * `Sharded` - a sharded database directory (see [`crate::sharded_db`]): each
+///     genome's block is read positionally out of whichever shard file holds it.
 enum DenseData {
     File(File),
     Owned(Vec<u8>),
+    Sharded(Box<crate::sharded_db::ShardSet>),
 }
 
 impl DenseData {
@@ -1015,7 +1021,9 @@ impl DenseData {
     fn bytes(&self) -> &[u8] {
         match self {
             DenseData::Owned(v) => &v[..],
-            DenseData::File(_) => unreachable!("File-backed db is read via with_block"),
+            DenseData::File(_) | DenseData::Sharded(_) => {
+                unreachable!("File-backed db is read via with_block")
+            }
         }
     }
 }
@@ -1070,12 +1078,12 @@ pub struct TwoStageDb {
 /// allocation header per genome and a pointer chase per genome per sample.
 pub struct SmallGenomeScreen {
     /// Genomes the stored index left below the floor, ascending.
-    genome_ids: Vec<u32>,
+    pub(crate) genome_ids: Vec<u32>,
     /// Row offsets into `hashes`, length `genome_ids.len() + 1`.
-    offsets: Vec<u32>,
+    pub(crate) offsets: Vec<u32>,
     /// Each genome's `floor` smallest dense hashes -- exactly the set a
     /// `--small-genome-screen loosen` build stores for it.
-    hashes: Vec<u64>,
+    pub(crate) hashes: Vec<u64>,
     /// Screen k-mer counts (the ANI denominator) for those genomes.
     counts: FxHashMap<u32, u32>,
     /// One past the largest retained hash, i.e. the densest rate this screen
@@ -1212,6 +1220,30 @@ fn build_db(
     }
 }
 
+/// Assemble a sharded database (see [`crate::sharded_db`]) from its main file's
+/// footer and screen index, and its shards.
+pub(crate) fn from_shards(
+    footer: Footer,
+    repeats: bool,
+    screen_index: ScreenIndex,
+    shards: crate::sharded_db::ShardSet,
+) -> TwoStageDb {
+    TwoStageDb {
+        c: footer.c,
+        k: footer.k,
+        screen_c: footer.screen_c,
+        checksum: None,
+        header_len: 0,
+        repeats,
+        index_offset: 0,
+        genomes: footer.genomes,
+        screen_index,
+        small_screen: None,
+        data: DenseData::Sharded(Box::new(shards)),
+        cache: Mutex::new(FxHashMap::default()),
+    }
+}
+
 /// Parse the header + index + footer of a `.syl2db` already resident in `data`.
 fn from_bytes(data: DenseData) -> io::Result<TwoStageDb> {
     let bytes = data.bytes();
@@ -1266,11 +1298,18 @@ impl TwoStageDb {
     pub fn version(&self) -> u8 {
         if self.repeats {
             VERSION_REPEATS
-        } else if self.checksum.is_some() {
+        } else if self.checksum.is_some() || self.is_sharded() {
+            // A sharded database's blocks are in the layout of the version written here.
             VERSION
         } else {
             VERSION_NO_CHECKSUM
         }
+    }
+
+    /// Whether this database was opened from a sharded directory
+    /// (`db-convert --sharded`) rather than a single file.
+    pub fn is_sharded(&self) -> bool {
+        matches!(self.data, DenseData::Sharded(_))
     }
 
     /// Source file name of genome `g` (for `--screen-dump` and diagnostics).
@@ -1291,6 +1330,62 @@ impl TwoStageDb {
         Ok(hashes)
     }
 
+    /// [`TwoStageDb::dense_sparse_prefix`] for each of `genomes`, in order, reading
+    /// blocks that sit next to each other on disk in one go.
+    ///
+    /// The genomes this is called for at open time (the small ones) are scattered
+    /// through a single-file database, but a sharded one keeps them all together (see
+    /// [`crate::sharded_db`]), so there they come back in a few large sequential reads
+    /// rather than one small read per genome -- which matters when there are millions
+    /// of them and the shards sit on network storage.
+    fn dense_sparse_prefixes(&self, genomes: &[u32], n: usize) -> io::Result<Vec<Vec<u64>>> {
+        /// Most bytes one coalesced read spans (unless a single block is larger).
+        const MAX_RUN_BYTES: u64 = 64 << 20;
+        let mut order: Vec<(usize, u64, u64, usize)> = genomes
+            .iter()
+            .enumerate()
+            .map(|(i, &g)| {
+                let (file, start, end) = self.block_range(g);
+                (file, start, end, i)
+            })
+            .collect();
+        order.sort_unstable();
+        // Runs of blocks that abut in the same file: (file, start, end, members), each
+        // member being (start, end, index into `genomes`).
+        type Run = (usize, u64, u64, Vec<(u64, u64, usize)>);
+        let mut runs: Vec<Run> = Vec::new();
+        for (file, start, end, i) in order {
+            match runs.last_mut() {
+                Some(run) if run.0 == file && run.2 == start && end - run.1 <= MAX_RUN_BYTES => {
+                    run.2 = end;
+                    run.3.push((start, end, i));
+                }
+                _ => runs.push((file, start, end, vec![(start, end, i)])),
+            }
+        }
+        let decoded: Vec<Vec<(usize, Vec<u64>)>> = runs
+            .par_iter()
+            .map(|(file, run_start, run_end, members)| {
+                let bytes = self.read_range(*file, *run_start, *run_end)?;
+                members
+                    .iter()
+                    .map(|&(start, end, i)| {
+                        let mut cur =
+                            &bytes[(start - run_start) as usize..(end - run_start) as usize];
+                        let mut hashes = read_hashes(&mut cur)?;
+                        hashes.truncate(n);
+                        Ok((i, hashes))
+                    })
+                    .collect::<io::Result<Vec<_>>>()
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut out: Vec<Vec<u64>> = vec![Vec::new(); genomes.len()];
+        for (i, hashes) in decoded.into_iter().flatten() {
+            out[i] = hashes;
+        }
+        Ok(out)
+    }
+
     /// Build the reader-side small-genome screen (see [`SmallGenomeScreen`]): every
     /// genome with fewer than `floor` *stored* screen k-mers gets its `floor`
     /// smallest dense hashes read back and retained in memory. `floor` plays the part
@@ -1307,10 +1402,7 @@ impl TwoStageDb {
         let genome_ids: Vec<u32> = (0..self.len() as u32)
             .filter(|&g| (self.screen_index.sparse_count[g as usize] as usize) < floor)
             .collect();
-        let per_genome: Vec<Vec<u64>> = genome_ids
-            .par_iter()
-            .map(|&g| self.dense_sparse_prefix(g, floor))
-            .collect::<io::Result<Vec<_>>>()?;
+        let per_genome = self.dense_sparse_prefixes(&genome_ids, floor)?;
 
         // Row offsets are u32, as everywhere else in this format. A large enough
         // `floor` on a large enough reference would wrap silently, so refuse.
@@ -1438,12 +1530,63 @@ impl TwoStageDb {
         let start = self.genomes[g as usize].dense_offset as usize;
         match &self.data {
             DenseData::Owned(v) => f(&v[start..]),
-            DenseData::File(file) => {
-                let end = self.block_end(g) as usize;
-                let mut buf = vec![0u8; end - start];
-                file.read_exact_at(&mut buf, start as u64)?;
-                f(&buf)
+            DenseData::File(_) | DenseData::Sharded(_) => {
+                let (file, start, end) = self.block_range(g);
+                f(&self.read_range(file, start, end)?)
             }
+        }
+    }
+
+    /// Where genome `g`'s dense region lives: `(file, start, end)`, where `file` is
+    /// the shard index of a sharded database and 0 otherwise. Unlike the
+    /// `with_block` slice of the owned backing, `end` is exact.
+    pub(crate) fn block_range(&self, g: u32) -> (usize, u64, u64) {
+        match &self.data {
+            DenseData::Sharded(s) => {
+                let loc = &s.locs[g as usize];
+                (loc.shard as usize, loc.offset, loc.offset + loc.len)
+            }
+            DenseData::File(_) | DenseData::Owned(_) => {
+                (0, self.genomes[g as usize].dense_offset, self.block_end(g))
+            }
+        }
+    }
+
+    /// Bytes `start..end` of backing file `file` (see [`TwoStageDb::block_range`]).
+    fn read_range(&self, file: usize, start: u64, end: u64) -> io::Result<Vec<u8>> {
+        let read = |f: &File| -> io::Result<Vec<u8>> {
+            let mut buf = vec![0u8; (end - start) as usize];
+            f.read_exact_at(&mut buf, start)?;
+            Ok(buf)
+        };
+        match &self.data {
+            DenseData::Owned(v) => Ok(v[start as usize..end as usize].to_vec()),
+            DenseData::File(f) => read(f),
+            DenseData::Sharded(s) => read(&s.files[file]),
+        }
+    }
+
+    /// Genome `g`'s dense region exactly as it sits on disk.
+    pub(crate) fn raw_block(&self, g: u32) -> io::Result<Vec<u8>> {
+        let (file, start, end) = self.block_range(g);
+        self.read_range(file, start, end)
+    }
+
+    /// The footer as stored, with each genome's `dense_offset` replaced by `offsets`.
+    pub(crate) fn footer_with_offsets(&self, offsets: &[u64]) -> Footer {
+        Footer {
+            c: self.c,
+            k: self.k,
+            screen_c: self.screen_c,
+            genomes: self
+                .genomes
+                .iter()
+                .zip(offsets)
+                .map(|(m, &o)| GenomeMeta {
+                    dense_offset: o,
+                    ..m.clone()
+                })
+                .collect(),
         }
     }
 
@@ -1512,7 +1655,7 @@ impl TwoStageDb {
                 DenseData::Owned(_) => {
                     (self.block_end(g) - self.genomes[g as usize].dense_offset) as usize
                 }
-                DenseData::File(_) => bytes.len(),
+                DenseData::File(_) | DenseData::Sharded(_) => bytes.len(),
             };
             let block = &bytes[..len];
             let mut cur = block;
@@ -1532,7 +1675,14 @@ impl TwoStageDb {
     ///
     /// `Ok(false)` means the file carries no checksum to check (an upstream sylph v2
     /// database), as opposed to `Ok(true)` for a verified one.
+    ///
+    /// A sharded database instead checks every one of its files against the size and
+    /// checksum recorded for it in its `CONTENTS.json`.
     pub fn verify_checksum(&self) -> io::Result<bool> {
+        if let DenseData::Sharded(s) = &self.data {
+            s.verify()?;
+            return Ok(true);
+        }
         let Some(expected) = self.checksum else {
             return Ok(false);
         };
@@ -1543,6 +1693,7 @@ impl TwoStageDb {
                 r.seek(SeekFrom::Start(self.header_len))?;
                 crate::checksum::hash_reader(r)?
             }
+            DenseData::Sharded(_) => unreachable!("verified above"),
         };
         if got != expected {
             return Err(crate::checksum::mismatch(
@@ -1568,7 +1719,13 @@ impl TwoStageDb {
 /// Open a `.syl2db` file from a path. Only the header + footer (the stage-1
 /// sparse index) are read up front; dense blocks are read positionally on demand
 /// during profiling, so opening is cheap and RSS stays low.
+///
+/// A directory is opened as a sharded database (`db-convert --sharded`; see
+/// [`crate::sharded_db`]), which behaves identically once open.
 pub fn open_file(path: &str) -> io::Result<TwoStageDb> {
+    if Path::new(path).is_dir() {
+        return crate::sharded_db::open_dir(Path::new(path));
+    }
     let file = File::open(path)?;
     let mut hdr = [0u8; HEADER_LEN as usize];
     // A v2 (upstream sylph) database is 8 bytes shorter in the header, and could in
@@ -1644,6 +1801,11 @@ pub fn run_db_convert(args: DbConvertArgs) {
         .build_global()
         .ok();
 
+    if let Some(size) = &args.sharded {
+        crate::sharded_db::run_db_convert_sharded(&args, size);
+        return;
+    }
+
     let mut genome_files = args.genomes.clone();
     if let Some(list) = &args.list_genomes {
         let text = std::fs::read_to_string(list).unwrap_or_else(|e| {
@@ -1657,9 +1819,32 @@ pub fn run_db_convert(args: DbConvertArgs) {
                 .map(String::from),
         );
     }
-    if args.files.is_empty() && genome_files.is_empty() {
+    let mut transcriptome_files = args.transcriptomes.clone();
+    if let Some(list) = &args.list_transcriptomes {
+        let text = std::fs::read_to_string(list).unwrap_or_else(|e| {
+            error!("Could not read transcriptome list {}: {}. Exiting", list, e);
+            std::process::exit(1);
+        });
+        transcriptome_files.extend(
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from),
+        );
+    }
+    // Each FASTA input with how its repeated k-mers are treated.
+    let fasta_inputs: Vec<(String, SeqKind)> = genome_files
+        .into_iter()
+        .map(|g| (g, SeqKind::Genome))
+        .chain(
+            transcriptome_files
+                .into_iter()
+                .map(|t| (t, SeqKind::Transcriptome)),
+        )
+        .collect();
+    if args.files.is_empty() && fasta_inputs.is_empty() {
         error!(
-            "No genomes supplied: give database sketches (*.syldb/*.syldbc) as arguments and/or FASTA files with -g/--gl. Exiting"
+            "No genomes supplied: give database sketches (*.syldb/*.syldbc) as arguments and/or FASTA files with -g/--gl/--transcriptomes/--tl. Exiting"
         );
         std::process::exit(1);
     }
@@ -1669,29 +1854,36 @@ pub fn run_db_convert(args: DbConvertArgs) {
         info!("Loading genome sketches from {}", f);
         sketches.extend(load_genome_sketches(f));
     }
-    if !genome_files.is_empty() {
+    if !fasta_inputs.is_empty() {
         if args.k != 21 && args.k != 31 {
             error!("-k must be 21 or 31. Exiting");
             std::process::exit(1);
         }
         info!(
-            "Sketching {} genome fasta(s) at -c {} -k {} --min-spacing {}",
-            genome_files.len(),
+            "Sketching {} genome/transcriptome fasta(s) at -c {} -k {} --min-spacing {}",
+            fasta_inputs.len(),
             args.c,
             args.k,
             args.min_spacing_kmer
         );
-        let sketched: Vec<GenomeSketch> = genome_files
+        let sketched: Vec<GenomeSketch> = fasta_inputs
             .par_iter()
-            .filter_map(|g| {
-                crate::sketch::sketch_genome(args.c, args.k, g, args.min_spacing_kmer, true)
+            .filter_map(|(g, kind)| {
+                crate::sketch::sketch_sequence_file(
+                    args.c,
+                    args.k,
+                    g,
+                    args.min_spacing_kmer,
+                    true,
+                    *kind,
+                )
             })
             .collect();
-        if sketched.len() < genome_files.len() {
+        if sketched.len() < fasta_inputs.len() {
             warn!(
-                "Only {} of {} genome fasta(s) could be sketched; the rest were skipped",
+                "Only {} of {} genome/transcriptome fasta(s) could be sketched; the rest were skipped",
                 sketched.len(),
-                genome_files.len()
+                fasta_inputs.len()
             );
         }
         sketches.extend(sketched);
@@ -1734,9 +1926,9 @@ pub fn run_db_convert(args: DbConvertArgs) {
         std::process::exit(1);
     }
 
-    // The format follows the output suffix when one is given: `.syl2db` stays readable by
-    // sylph (dropping any repeats), `.syl3db` records repeats and so needs every genome
-    // sketched from FASTA. With neither, write a `.syl3db` whenever the repeats are known.
+    // The format follows the output suffix: `.syl3db` records repeats and so needs every
+    // genome sketched from FASTA; anything else is a sylph-readable `.syl2db` (dropping any
+    // repeats), with the suffix appended unless already there.
     let missing_repeats = sketches.iter().filter(|s| s.repeat_kmers.is_none()).count();
     let (out, repeats) = if args.output.ends_with(REPEAT_DB_SUFFIX) {
         if missing_repeats > 0 {
@@ -1753,8 +1945,6 @@ pub fn run_db_convert(args: DbConvertArgs) {
         (args.output.clone(), true)
     } else if args.output.ends_with(TWO_STAGE_DB_SUFFIX) {
         (args.output.clone(), false)
-    } else if missing_repeats == 0 {
-        (format!("{}{}", args.output, REPEAT_DB_SUFFIX), true)
     } else {
         (format!("{}{}", args.output, TWO_STAGE_DB_SUFFIX), false)
     };
@@ -1783,21 +1973,11 @@ pub fn run_db_convert(args: DbConvertArgs) {
             sketches.len(),
             REPEAT_DB_SUFFIX
         );
-    } else if missing_repeats > 0 {
-        warn!(
-            "Writing a {}: {} of {} genomes came from a .syldb, which does not record repeated \
-             k-mers, so this database cannot be used with `profile --reassign em`. Build a {} \
-             from FASTA (-g/--gl) for that.",
-            TWO_STAGE_DB_SUFFIX,
-            missing_repeats,
-            sketches.len(),
-            REPEAT_DB_SUFFIX
-        );
     } else {
         info!(
-            "Writing a {} as requested, without repeated k-mers, so it cannot be used with \
-             `profile --reassign em`; name the output {} for that.",
-            TWO_STAGE_DB_SUFFIX, REPEAT_DB_SUFFIX
+            "Writing a {} (sylph-compatible, no repeated k-mers). `profile --reassign em` needs \
+             a {} instead: build one from FASTA (-g/--gl) with an output name ending in {}.",
+            TWO_STAGE_DB_SUFFIX, REPEAT_DB_SUFFIX, REPEAT_DB_SUFFIX
         );
     }
     let w =
@@ -1843,9 +2023,9 @@ pub fn run_db_add(args: DbAddArgs) {
         .build_global()
         .ok();
 
-    if args.files.is_empty() && args.genomes.is_empty() {
+    if args.files.is_empty() && args.genomes.is_empty() && args.transcriptomes.is_empty() {
         error!(
-            "No genomes to add: give database sketches (*.syldb/*.syldbc) as arguments and/or FASTA files with -g. Exiting"
+            "No genomes to add: give database sketches (*.syldb/*.syldbc) as arguments and/or FASTA files with -g/--transcriptomes. Exiting"
         );
         std::process::exit(1);
     }
@@ -1858,6 +2038,16 @@ pub fn run_db_add(args: DbAddArgs) {
         error!("{} is not a valid two-stage database: {}", args.database, e);
         std::process::exit(1);
     });
+    if db.is_sharded() && args.output.is_none() {
+        error!(
+            "{} is a sharded database, which db-add cannot grow in place. Give -o to write the \
+             grown database as a single {} file, then re-shard that with db-convert --sharded. \
+             Exiting",
+            args.database,
+            db.format_suffix()
+        );
+        std::process::exit(1);
+    }
     if !args.no_verify {
         info!("Verifying {} before growing it...", args.database);
         let verified = db.verify_checksum().unwrap_or_else(|e| {
@@ -1889,7 +2079,18 @@ pub fn run_db_add(args: DbAddArgs) {
         info!("Loading genome sketches from {}", f);
         new_sketches.extend(load_genome_sketches(f));
     }
-    if !args.genomes.is_empty() {
+    // Each FASTA input with how its repeated k-mers are treated.
+    let fasta_inputs: Vec<(&String, SeqKind)> = args
+        .genomes
+        .iter()
+        .map(|g| (g, SeqKind::Genome))
+        .chain(
+            args.transcriptomes
+                .iter()
+                .map(|t| (t, SeqKind::Transcriptome)),
+        )
+        .collect();
+    if !fasta_inputs.is_empty() {
         // Default the spacing to whatever the existing genomes used: a mismatch
         // changes which k-mers a genome contributes, so the added genomes would be
         // sketched on subtly different terms from the ones they are profiled against.
@@ -1901,23 +2102,24 @@ pub fn run_db_add(args: DbAddArgs) {
             }
         });
         info!(
-            "Sketching {} genome fasta(s) at -c {} -k {} --min-spacing {} (matching {})",
-            args.genomes.len(),
+            "Sketching {} genome/transcriptome fasta(s) at -c {} -k {} --min-spacing {} (matching {})",
+            fasta_inputs.len(),
             db.c,
             db.k,
             min_spacing,
             args.database
         );
-        let sketched: Vec<GenomeSketch> = args
-            .genomes
+        let sketched: Vec<GenomeSketch> = fasta_inputs
             .par_iter()
-            .filter_map(|g| crate::sketch::sketch_genome(db.c, db.k, g, min_spacing, true))
+            .filter_map(|(g, kind)| {
+                crate::sketch::sketch_sequence_file(db.c, db.k, g, min_spacing, true, *kind)
+            })
             .collect();
-        if sketched.len() < args.genomes.len() {
+        if sketched.len() < fasta_inputs.len() {
             warn!(
-                "Only {} of {} genome fasta(s) could be sketched; the rest were skipped",
+                "Only {} of {} genome/transcriptome fasta(s) could be sketched; the rest were skipped",
                 sketched.len(),
-                args.genomes.len()
+                fasta_inputs.len()
             );
         }
         new_sketches.extend(sketched);

@@ -426,6 +426,8 @@ fn check_args_valid(args: &SketchArgs) {
         && args.genomes.is_none()
         && args.reads.is_none()
         && args.list_genomes.is_none()
+        && args.transcriptomes.is_none()
+        && args.list_transcriptomes.is_none()
         && args.list_reads.is_none()
         && args.list_first_pair.is_none()
         && args.list_second_pair.is_none()
@@ -520,6 +522,15 @@ fn parse_reads_and_genomes(
     }
 }
 
+/// `--transcriptomes` / `--tl` inputs.
+fn parse_transcriptomes(args: &SketchArgs) -> Vec<String> {
+    let mut out = args.transcriptomes.clone().unwrap_or_default();
+    if let Some(list) = &args.list_transcriptomes {
+        parse_line_file(list, &mut out);
+    }
+    out
+}
+
 fn parse_paired_end_reads(
     args: &SketchArgs,
     first_pairs: &mut Vec<String>,
@@ -587,6 +598,16 @@ pub fn sketch(args: SketchArgs) {
     check_args_valid(&args);
     parse_ambiguous_files(&args, &mut read_inputs, &mut genome_inputs);
     parse_reads_and_genomes(&args, &mut read_inputs, &mut genome_inputs);
+    // Each database input with how its repeated k-mers are treated.
+    let genome_inputs: Vec<(String, SeqKind)> = genome_inputs
+        .into_iter()
+        .map(|g| (g, SeqKind::Genome))
+        .chain(
+            parse_transcriptomes(&args)
+                .into_iter()
+                .map(|t| (t, SeqKind::Transcriptome)),
+        )
+        .collect();
     parse_paired_end_reads(&args, &mut first_pairs, &mut second_pairs);
     let interleaved_inputs = args.interleaved.clone();
     let ref_index = args.reference.as_ref().map(|path| {
@@ -956,26 +977,28 @@ pub fn sketch(args: SketchArgs) {
         let all_genome_sketches: Mutex<Vec<(usize, Vec<GenomeSketch>)>> = Mutex::new(vec![]);
 
         iter_vec.into_par_iter().for_each(|i| {
-            let genome_file = &genome_inputs[i];
+            let (genome_file, kind) = &genome_inputs[i];
             if args.individual {
-                let indiv_gn_sketches = sketch_genome_individual(
+                let indiv_gn_sketches = sketch_individual(
                     args.c,
                     args.k,
                     genome_file,
                     args.min_spacing_kmer,
                     !args.no_pseudotax,
+                    *kind,
                 );
                 all_genome_sketches
                     .lock()
                     .unwrap()
                     .push((i, indiv_gn_sketches));
             } else {
-                let genome_sketch = sketch_genome(
+                let genome_sketch = sketch_sequence_file(
                     args.c,
                     args.k,
                     genome_file,
                     args.min_spacing_kmer,
                     !args.no_pseudotax,
+                    *kind,
                 );
                 if let Some(genome_sketch) = genome_sketch {
                     all_genome_sketches
@@ -1026,12 +1049,119 @@ pub fn sketch(args: SketchArgs) {
     info!("Finished.");
 }
 
+/// How a FASTA file's sampled k-mers are treated when it is sketched as a database
+/// entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeqKind {
+    /// A genome: a sampled k-mer seen more than once is a repeat. Repeats are left
+    /// out of `genome_kmers`, since a repeat's read count is its copy number times
+    /// the coverage, and recorded in `GenomeSketch::repeat_kmers`.
+    Genome,
+    /// An assembled transcriptome: splice variants (and alleles, fragments) of one
+    /// locus share sequence, so a k-mer seen more than once is still taken to be
+    /// single-copy in the organism's genome. Each distinct k-mer is kept once, no
+    /// repeats are recorded, and the size is the distinct-sequence length (see
+    /// [`select_kmers`]).
+    Transcriptome,
+}
+
+/// The k-mers chosen from one sketched sequence file (or record).
+struct SelectedKmers {
+    genome_kmers: Vec<Kmer>,
+    pseudotax: Vec<Kmer>,
+    repeats: Vec<Kmer>,
+    /// Distinct sampled k-mers / sampled k-mer occurrences (1 when no k-mer occurs
+    /// twice). For a transcriptome, the total sequence length is scaled by this to
+    /// estimate the length of distinct sequence, i.e. without the copies of a locus
+    /// that its splice variants repeat.
+    distinct_fraction: f64,
+}
+
+/// Choose a sketch's k-mers from `kmer_vec` (`(contig, position, hash)`, sorted
+/// here), keeping k-mers at least `min_spacing` apart along each contig.
+fn select_kmers(
+    kmer_vec: &mut [(usize, usize, u64)],
+    min_spacing: usize,
+    pseudotax: bool,
+    kind: SeqKind,
+) -> SelectedKmers {
+    kmer_vec.sort();
+    let mut kmer_set = MMHashSet::default();
+    let mut duplicate_set = MMHashSet::default();
+    for (_, _, km) in kmer_vec.iter() {
+        if !kmer_set.insert(km) {
+            duplicate_set.insert(km);
+        }
+    }
+    let distinct_fraction = if kmer_vec.is_empty() {
+        1.
+    } else {
+        kmer_set.len() as f64 / kmer_vec.len() as f64
+    };
+
+    let mut genome_kmers = Vec::with_capacity(kmer_set.len());
+    let mut pseudotax_kmers = vec![];
+    // Transcriptome: a k-mer is considered at its first occurrence only, so it is
+    // never both kept and spacing-dropped, nor kept twice.
+    let mut seen = MMHashSet::default();
+    let mut last_pos = 0;
+    let mut last_contig = 0;
+    for (contig, pos, km) in kmer_vec.iter() {
+        let consider = match kind {
+            SeqKind::Genome => !duplicate_set.contains(&km),
+            SeqKind::Transcriptome => seen.insert(km),
+        };
+        if consider {
+            if last_pos == 0 || last_contig != *contig || pos - last_pos > min_spacing {
+                genome_kmers.push(*km);
+                last_contig = *contig;
+                last_pos = *pos;
+            } else if pseudotax {
+                pseudotax_kmers.push(*km);
+            }
+        }
+    }
+    let repeats = match kind {
+        SeqKind::Genome => sorted_repeats(&duplicate_set),
+        SeqKind::Transcriptome => vec![],
+    };
+    SelectedKmers {
+        genome_kmers,
+        pseudotax: pseudotax_kmers,
+        repeats,
+        distinct_fraction,
+    }
+}
+
+/// The size recorded for a sketched sequence of `total_len` bases.
+fn sketched_size(total_len: usize, sel: &SelectedKmers, kind: SeqKind) -> usize {
+    match kind {
+        SeqKind::Genome => total_len,
+        SeqKind::Transcriptome => {
+            ((total_len as f64 * sel.distinct_fraction).round() as usize).min(total_len)
+        }
+    }
+}
+
 pub fn sketch_genome_individual(
     c: usize,
     k: usize,
     ref_file: &str,
     min_spacing: usize,
     pseudotax: bool,
+) -> Vec<GenomeSketch> {
+    sketch_individual(c, k, ref_file, min_spacing, pseudotax, SeqKind::Genome)
+}
+
+/// Like [`sketch_genome_individual`] / [`sketch_genome`], with `kind` choosing how
+/// k-mers occurring more than once are treated (see [`SeqKind`]).
+pub fn sketch_individual(
+    c: usize,
+    k: usize,
+    ref_file: &str,
+    min_spacing: usize,
+    pseudotax: bool,
+    kind: SeqKind,
 ) -> Vec<GenomeSketch> {
     let reader = parse_fastx_file(ref_file);
     if reader.is_err() {
@@ -1046,7 +1176,6 @@ pub fn sketch_genome_individual(
             return_genome_sketch.k = k;
             return_genome_sketch.file_name = ref_file.to_string();
             if record.is_ok() {
-                let mut pseudotax_track_kmers = vec![];
                 let mut kmer_vec = vec![];
                 let record =
                     record.unwrap_or_else(|_| panic!("Invalid record for file {} ", ref_file));
@@ -1056,37 +1185,14 @@ pub fn sketch_genome_individual(
                 let seq = record.seq();
 
                 extract_markers_positions(&seq, &mut kmer_vec, c, k, 0);
+                let sel = select_kmers(&mut kmer_vec, min_spacing, pseudotax, kind);
 
-                let mut kmer_set = MMHashSet::default();
-                let mut duplicate_set = MMHashSet::default();
-                let mut new_vec = Vec::with_capacity(kmer_vec.len());
-                kmer_vec.sort();
-                for (_, _pos, km) in kmer_vec.iter() {
-                    if !kmer_set.contains(&km) {
-                        kmer_set.insert(km);
-                    } else {
-                        duplicate_set.insert(km);
-                    }
-                }
-                let mut last_pos = 0;
-                for (_, pos, km) in kmer_vec.iter() {
-                    if !duplicate_set.contains(&km) {
-                        if last_pos == 0 || pos - last_pos > min_spacing {
-                            new_vec.push(*km);
-                            last_pos = *pos;
-                        } else if pseudotax {
-                            pseudotax_track_kmers.push(*km);
-                        }
-                    }
-                }
-
-                return_genome_sketch.gn_size = record.seq().len();
-                return_genome_sketch.genome_kmers = new_vec;
-                return_genome_sketch.repeat_kmers = Some(sorted_repeats(&duplicate_set));
+                return_genome_sketch.gn_size = sketched_size(seq.len(), &sel, kind);
+                return_genome_sketch.genome_kmers = sel.genome_kmers;
+                return_genome_sketch.repeat_kmers = Some(sel.repeats);
                 return_genome_sketch.min_spacing = min_spacing;
                 if pseudotax {
-                    return_genome_sketch.pseudotax_tracked_nonused_kmers =
-                        Some(pseudotax_track_kmers);
+                    return_genome_sketch.pseudotax_tracked_nonused_kmers = Some(sel.pseudotax);
                 }
                 return_vec.push(return_genome_sketch);
             } else {
@@ -1113,9 +1219,40 @@ pub fn sketch_genome(
     min_spacing: usize,
     pseudotax: bool,
 ) -> Option<GenomeSketch> {
+    sketch_sequence_file(c, k, ref_file, min_spacing, pseudotax, SeqKind::Genome)
+}
+
+/// Sketch an assembled transcriptome as one database entry: like [`sketch_genome`],
+/// but every k-mer is taken to be single-copy (see [`SeqKind::Transcriptome`]).
+pub fn sketch_transcriptome(
+    c: usize,
+    k: usize,
+    ref_file: &str,
+    min_spacing: usize,
+    pseudotax: bool,
+) -> Option<GenomeSketch> {
+    sketch_sequence_file(
+        c,
+        k,
+        ref_file,
+        min_spacing,
+        pseudotax,
+        SeqKind::Transcriptome,
+    )
+}
+
+/// Sketch all records of `ref_file` as one database entry, treating k-mers that
+/// occur more than once as `kind` says.
+pub fn sketch_sequence_file(
+    c: usize,
+    k: usize,
+    ref_file: &str,
+    min_spacing: usize,
+    pseudotax: bool,
+    kind: SeqKind,
+) -> Option<GenomeSketch> {
     let reader = parse_fastx_file(ref_file);
     let mut vec = vec![];
-    let mut pseudotax_track_kmers = vec![];
     if reader.is_err() {
         warn!("{} is not a valid fasta/fastq file; skipping.", ref_file);
         None
@@ -1127,6 +1264,7 @@ pub fn sketch_genome(
         return_genome_sketch.k = k;
         return_genome_sketch.file_name = ref_file.to_string();
         let mut contig_number = 0;
+        let mut total_len = 0;
         while let Some(record) = reader.next() {
             if record.is_ok() {
                 let record =
@@ -1139,7 +1277,7 @@ pub fn sketch_genome(
                 }
                 let seq = record.seq();
 
-                return_genome_sketch.gn_size += seq.len();
+                total_len += seq.len();
                 extract_markers_positions(&seq, &mut vec, c, k, contig_number);
 
                 contig_number += 1
@@ -1148,36 +1286,13 @@ pub fn sketch_genome(
                 return None;
             }
         }
-        let mut kmer_set = MMHashSet::default();
-        let mut duplicate_set = MMHashSet::default();
-        let mut new_vec = Vec::with_capacity(vec.len());
-        vec.sort();
-        for (_, _, km) in vec.iter() {
-            if !kmer_set.contains(&km) {
-                kmer_set.insert(km);
-            } else {
-                duplicate_set.insert(km);
-            }
-        }
-
-        let mut last_pos = 0;
-        let mut last_contig = 0;
-        for (contig, pos, km) in vec.iter() {
-            if !duplicate_set.contains(&km) {
-                if last_pos == 0 || last_contig != *contig || pos - last_pos > min_spacing {
-                    new_vec.push(*km);
-                    last_contig = *contig;
-                    last_pos = *pos;
-                } else if pseudotax {
-                    pseudotax_track_kmers.push(*km);
-                }
-            }
-        }
-        return_genome_sketch.genome_kmers = new_vec;
-        return_genome_sketch.repeat_kmers = Some(sorted_repeats(&duplicate_set));
+        let sel = select_kmers(&mut vec, min_spacing, pseudotax, kind);
+        return_genome_sketch.gn_size = sketched_size(total_len, &sel, kind);
+        return_genome_sketch.genome_kmers = sel.genome_kmers;
+        return_genome_sketch.repeat_kmers = Some(sel.repeats);
         return_genome_sketch.min_spacing = min_spacing;
         if pseudotax {
-            return_genome_sketch.pseudotax_tracked_nonused_kmers = Some(pseudotax_track_kmers);
+            return_genome_sketch.pseudotax_tracked_nonused_kmers = Some(sel.pseudotax);
         }
         Some(return_genome_sketch)
     }

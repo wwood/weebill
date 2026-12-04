@@ -9,6 +9,7 @@ pub mod merge;
 pub mod reassign;
 pub mod refdelta;
 pub mod seeding;
+pub mod sharded_db;
 pub mod sketch;
 pub mod twostage_db;
 pub mod types;
