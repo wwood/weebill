@@ -1226,6 +1226,76 @@ fn test_db_convert_sharded() {
         .stdout(predicate::str::contains("sharded: true"))
         .stdout(predicate::str::contains("num_genomes: 3"));
 
+    // `db-add` cannot grow a sharded database in place, and leaves it untouched.
+    let before: Vec<(String, Vec<u8>)> = {
+        let mut v: Vec<_> = fs::read_dir(&sharded)
+            .unwrap()
+            .map(|e| {
+                let p = e.unwrap().path();
+                (p.display().to_string(), fs::read(&p).unwrap())
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("db-add")
+        .arg("-D")
+        .arg(&sharded)
+        .arg("-g")
+        .arg("./test_files/e.fergusonii-ATCC35469.fasta.gz")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot grow in place"));
+    let after: Vec<(String, Vec<u8>)> = {
+        let mut v: Vec<_> = fs::read_dir(&sharded)
+            .unwrap()
+            .map(|e| {
+                let p = e.unwrap().path();
+                (p.display().to_string(), fs::read(&p).unwrap())
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    assert!(
+        before == after,
+        "sharded database changed by a refused db-add"
+    );
+
+    // With -o it writes a single-file database, the same as adding to the source file.
+    for (src, out) in [(&sharded, "from_sharded"), (&db, "from_file")] {
+        let mut cmd = Command::cargo_bin("weebill").unwrap();
+        cmd.arg("db-add")
+            .arg("-D")
+            .arg(src)
+            .arg("-g")
+            .arg("./test_files/e.fergusonii-ATCC35469.fasta.gz")
+            .arg("-o")
+            .arg(format!("{}/{}", dir, out))
+            .assert()
+            .success();
+    }
+    let grown = format!("{}/from_sharded.syl2db", dir);
+    assert_eq!(
+        fs::read(&grown).unwrap(),
+        fs::read(format!("{}/from_file.syl2db", dir)).unwrap()
+    );
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("inspect")
+        .arg(&grown)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("checksum: ok"))
+        .stdout(predicate::str::contains("num_genomes: 4"));
+
+    // A corrupted shard is caught by `inspect`.
+    let shard = format!("{}/dense.0001.bin", sharded);
+    let len = fs::metadata(&shard).unwrap().len();
+    flip_byte(&shard, len / 2);
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("inspect").arg(&sharded).assert().failure();
+
     // Too small for any genome's block: refused, and nothing written.
     let too_small = format!("{}/too_small", dir);
     let mut cmd = Command::cargo_bin("weebill").unwrap();
@@ -4534,6 +4604,34 @@ fn test_transcriptome_database() {
         .assert()
         .success();
     let db2 = format!("{}/tx.syl2db", dir);
+    // `--tl` (a list file) gives the same database as `--transcriptomes`, and the same
+    // sketch.
+    let list = format!("{}/tx_list.txt", dir);
+    fs::write(&list, format!("{}\n", tx)).unwrap();
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("db-convert")
+        .arg("--tl")
+        .arg(&list)
+        .arg("-o")
+        .arg(format!("{}/tx_from_list", dir))
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read(format!("{}/tx_from_list.syl2db", dir)).unwrap(),
+        fs::read(&db2).unwrap()
+    );
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("sketch")
+        .arg("--tl")
+        .arg(&list)
+        .arg("-o")
+        .arg(format!("{}/as_tx_from_list", dir))
+        .assert()
+        .success();
+    assert_eq!(
+        syldb_kmers_and_sizes(&format!("{}/as_tx_from_list.syldb", dir)),
+        syldb_kmers_and_sizes(&format!("{}/as_tx.syldb", dir))
+    );
     for (db, mode) in [
         (&db, "em"),
         (&db, "winner-take-all"),

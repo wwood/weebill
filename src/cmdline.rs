@@ -294,7 +294,7 @@ pub struct RefCompressArgs {
     #[clap(
         short = 'r',
         long = "reference",
-        help = "Reference database (*.sylref) produced by `sylph ref-build`"
+        help = "Reference database (*.sylref) produced by `weebill ref-build`"
     )]
     pub ref_db: Option<String>,
     #[clap(
@@ -405,7 +405,7 @@ pub struct SketchArgs {
     #[clap(
         long = "reference",
         help_heading = "OUTPUT",
-        help = "Reference database (*.sylref from `sylph ref-build`) used to write sample sketches directly as *.sylspr"
+        help = "Reference database (*.sylref from `weebill ref-build`) used to write sample sketches directly as *.sylspr"
     )]
     pub reference: Option<String>,
     #[clap(
@@ -818,7 +818,7 @@ pub struct ContainArgs {
     #[clap(
         long = "reference",
         help_heading = "INPUT/OUTPUT",
-        help = "Reference database (*.sylref from `sylph ref-build`) used to decode reference-delta compressed samples (*.sylspr). Required when any input is a *.sylspr file."
+        help = "Reference database (*.sylref from `weebill ref-build`) used to decode reference-delta compressed samples (*.sylspr). Required when any input is a *.sylspr file."
     )]
     pub reference: Option<String>,
     #[clap(
