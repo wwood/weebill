@@ -50,6 +50,24 @@ pub(crate) fn decode_subset<R: BufRead>(r: &mut R, domain: u64) -> io::Result<Ve
     }
 }
 
+/// Merge two ascending slices into one ascending vector (duplicates kept).
+fn merge_sorted(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] <= b[j] {
+            out.push(a[i]);
+            i += 1;
+        } else {
+            out.push(b[j]);
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
 // --- decompress_seq / decompress_seq_with_meta -------------------------------
 
 /// Decompress a reference-delta read sketch. Only the genomes referenced by the
@@ -120,6 +138,9 @@ pub fn decompress_seq_with_meta<R: Read>(
         let _ = read_uvarint(&mut r)?;
     }
 
+    // Hashes explained by the reference (hit genomes, pool) and error k-mers are
+    // collected unsorted; the novel hashes (usually most of a sample) are
+    // already sorted, so only the former need sorting before a linear merge.
     let mut hashes: Vec<u64> = Vec::new();
     let nhit = read_uvarint(&mut r)? as usize;
     let mut g = 0u64;
@@ -140,7 +161,6 @@ pub fn decompress_seq_with_meta<R: Read>(
         }
     }
     let novel = read_hashes(&mut r)?;
-    hashes.extend_from_slice(&novel);
 
     // error k-mers: reconstruct each (genome, position, offset, base) entry back
     // to its canonical FracMinHash hash using the stored genome sequence.
@@ -187,6 +207,7 @@ pub fn decompress_seq_with_meta<R: Read>(
     }
 
     hashes.sort_unstable();
+    let hashes = merge_sorted(&hashes, &novel);
     let mut kmer_counts = FxHashMap::with_capacity_and_hasher(hashes.len(), Default::default());
     for &h in &hashes {
         let count = read_uvarint(&mut r)? as u32;
@@ -205,4 +226,23 @@ pub fn decompress_seq_with_meta<R: Read>(
         },
         meta,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_sorted;
+
+    #[test]
+    fn test_merge_sorted_matches_sort() {
+        let mut rng = fastrand::Rng::with_seed(5);
+        for (na, nb) in [(0, 0), (0, 5), (5, 0), (1, 1), (100, 1000), (1000, 3)] {
+            let mut a: Vec<u64> = (0..na).map(|_| rng.u64(0..500)).collect();
+            let mut b: Vec<u64> = (0..nb).map(|_| rng.u64(0..500)).collect();
+            a.sort_unstable();
+            b.sort_unstable();
+            let mut expected = [a.clone(), b.clone()].concat();
+            expected.sort_unstable();
+            assert_eq!(merge_sorted(&a, &b), expected);
+        }
+    }
 }
