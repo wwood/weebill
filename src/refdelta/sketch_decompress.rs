@@ -8,11 +8,11 @@ use super::{
 use crate::compress::{read_hashes, read_string, read_uvarint};
 use crate::types::*;
 use fxhash::FxHashMap;
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read};
 
 // --- adaptive present/absent subset decoding ---------------------------------
 
-pub(crate) fn decode_subset<R: Read>(r: &mut R, domain: u64) -> io::Result<Vec<u64>> {
+pub(crate) fn decode_subset<R: BufRead>(r: &mut R, domain: u64) -> io::Result<Vec<u64>> {
     let mut scheme = [0u8; 1];
     r.read_exact(&mut scheme)?;
     match scheme[0] {

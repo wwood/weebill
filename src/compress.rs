@@ -151,42 +151,100 @@ impl<'a, W: Write> BitWriter<'a, W> {
     }
 }
 
-/// MSB-first bit reader over a byte source. Reads at most one byte ahead of the
-/// bits consumed, so after `align` the underlying reader is positioned exactly
-/// at the next byte boundary (matching `BitWriter::finish`'s padding).
-struct BitReader<'a, R: Read> {
+/// MSB-first bit reader that decodes straight out of a `BufRead`'s buffer.
+///
+/// Bits are held left-aligned in a 128-bit accumulator, so unary runs are read
+/// with one `leading_ones` and fixed-width fields with one shift. Refills copy
+/// up to 8 bytes at a time from the reader's buffer *without consuming them*;
+/// bytes are only consumed (`BufRead::consume`) when the buffer is exhausted or
+/// in [`BitReader::finish`], which hands back any whole bytes that were loaded
+/// but not needed. The source therefore ends up positioned exactly after the
+/// byte holding the last bit read (matching `BitWriter::finish`'s padding),
+/// just as a reader taking one byte at a time would leave it.
+struct BitReader<'a, R: BufRead> {
     r: &'a mut R,
-    cur: u8,
-    nleft: u32,
+    /// Unread bits, left-aligned (the next bit is bit 127); lower bits are zero.
+    acc: u128,
+    nbits: u32,
+    /// Bytes of the reader's current buffer loaded into `acc` but not yet
+    /// consumed from the reader.
+    pending: usize,
 }
 
-impl<'a, R: Read> BitReader<'a, R> {
+impl<'a, R: BufRead> BitReader<'a, R> {
     fn new(r: &'a mut R) -> Self {
         BitReader {
             r,
-            cur: 0,
-            nleft: 0,
+            acc: 0,
+            nbits: 0,
+            pending: 0,
         }
+    }
+
+    /// Load more bytes into the accumulator (at least one, up to 120 bits held).
+    ///
+    /// Only called when the current read needs more bits than are held, so every
+    /// bit already held will be used: consuming them from the reader when its
+    /// buffer runs dry can never consume a byte the stream did not need.
+    #[cold]
+    #[inline(never)]
+    fn refill_slow(&mut self) -> io::Result<()> {
+        let avail = self.r.fill_buf()?.len() - self.pending;
+        if avail == 0 {
+            self.r.consume(self.pending);
+            self.pending = 0;
+            if self.r.fill_buf()?.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Golomb-Rice bitstream truncated",
+                ));
+            }
+        }
+        self.refill_fast()
     }
 
     #[inline]
-    fn read_bit(&mut self) -> io::Result<u64> {
-        if self.nleft == 0 {
-            let mut byte = [0u8; 1];
-            self.r.read_exact(&mut byte)?;
-            self.cur = byte[0];
-            self.nleft = 8;
+    fn refill_fast(&mut self) -> io::Result<()> {
+        let buf = self.r.fill_buf()?;
+        let rest = &buf[self.pending..];
+        if rest.len() >= 8 && self.nbits <= 56 {
+            let w = u64::from_be_bytes(rest[..8].try_into().unwrap());
+            self.acc |= (w as u128) << (64 - self.nbits);
+            self.nbits += 64;
+            self.pending += 8;
+        } else if rest.is_empty() {
+            return self.refill_slow();
+        } else {
+            let mut i = 0;
+            while i < rest.len() && self.nbits <= 112 {
+                self.acc |= (rest[i] as u128) << (120 - self.nbits);
+                self.nbits += 8;
+                i += 1;
+            }
+            self.pending += i;
         }
-        self.nleft -= 1;
-        Ok(((self.cur >> self.nleft) & 1) as u64)
+        Ok(())
     }
 
+    #[inline]
+    fn skip(&mut self, n: u32) {
+        // n <= nbits <= 128; a shift by 128 would overflow, so special-case it.
+        self.acc = if n >= 128 { 0 } else { self.acc << n };
+        self.nbits -= n;
+    }
+
+    /// Read `n` (<= 64) bits as an unsigned integer, MSB first.
     #[inline]
     fn read_bits(&mut self, n: u32) -> io::Result<u64> {
-        let mut v = 0u64;
-        for _ in 0..n {
-            v = (v << 1) | self.read_bit()?;
+        debug_assert!(n <= 64);
+        if n == 0 {
+            return Ok(0);
         }
+        while self.nbits < n {
+            self.refill_fast()?;
+        }
+        let v = (self.acc >> (128 - n)) as u64;
+        self.skip(n);
         Ok(v)
     }
 
@@ -199,15 +257,29 @@ impl<'a, R: Read> BitReader<'a, R> {
     #[inline]
     fn read_unary(&mut self) -> io::Result<u64> {
         let mut q = 0u64;
-        while self.read_bit()? == 1 {
-            q += 1;
+        loop {
+            if self.nbits == 0 {
+                self.refill_fast()?;
+            }
+            // Bits below the held ones are zero, so this never counts past
+            // `nbits`; equality means every held bit was a one.
+            let ones = self.acc.leading_ones().min(self.nbits);
+            q += ones as u64;
+            if ones < self.nbits {
+                self.skip(ones + 1);
+                return Ok(q);
+            }
+            self.skip(ones);
         }
-        Ok(q)
     }
 
-    /// Discard any buffered bits, returning to a byte boundary.
-    fn align(&mut self) {
-        self.nleft = 0;
+    /// Discard the rest of the current byte and leave the reader positioned at
+    /// the next byte boundary: whole bytes loaded but not needed are handed back
+    /// by not consuming them.
+    fn finish(self) {
+        let unused_bytes = (self.nbits / 8) as usize;
+        debug_assert!(unused_bytes <= self.pending);
+        self.r.consume(self.pending - unused_bytes);
     }
 }
 
@@ -335,7 +407,7 @@ pub(crate) fn write_hashes<W: Write>(w: &mut W, hashes: &[u64]) -> io::Result<()
     bw.finish()
 }
 
-pub(crate) fn read_hashes<R: Read>(r: &mut R) -> io::Result<Vec<u64>> {
+pub(crate) fn read_hashes<R: BufRead>(r: &mut R) -> io::Result<Vec<u64>> {
     let n = read_uvarint(r)? as usize;
     if n == 0 {
         return Ok(Vec::new());
@@ -354,7 +426,7 @@ pub(crate) fn read_hashes<R: Read>(r: &mut R) -> io::Result<Vec<u64>> {
         prev = prev.wrapping_add(gap);
         out.push(prev);
     }
-    br.align();
+    br.finish();
     Ok(out)
 }
 
@@ -442,7 +514,7 @@ fn write_genome_sketch<W: Write>(w: &mut W, s: &GenomeSketch) -> io::Result<()> 
     Ok(())
 }
 
-fn read_genome_sketch<R: Read>(r: &mut R) -> io::Result<GenomeSketch> {
+fn read_genome_sketch<R: BufRead>(r: &mut R) -> io::Result<GenomeSketch> {
     let file_name = read_string(r)?;
     let first_contig_name = read_string(r)?;
     let c = read_uvarint(r)? as usize;
@@ -602,4 +674,185 @@ pub fn read_seq_sketch_compressed_with_meta<R: Read>(
         },
         meta,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The original one-bit-per-call decoder, kept as a reference to check the
+    /// word-level `BitReader` decodes identically and leaves the source at the
+    /// same position.
+    fn read_hashes_bitwise<R: Read>(r: &mut R) -> io::Result<Vec<u64>> {
+        let n = read_uvarint(r)? as usize;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut kbuf = [0u8; 1];
+        r.read_exact(&mut kbuf)?;
+        let k = kbuf[0] as u32;
+        let (mut cur, mut nleft) = (0u8, 0u32);
+        let mut bit = |r: &mut R| -> io::Result<u64> {
+            if nleft == 0 {
+                let mut b = [0u8; 1];
+                r.read_exact(&mut b)?;
+                cur = b[0];
+                nleft = 8;
+            }
+            nleft -= 1;
+            Ok(((cur >> nleft) & 1) as u64)
+        };
+        let mut out = Vec::with_capacity(n);
+        let mut prev = 0u64;
+        for _ in 0..n {
+            let mut q = 0u64;
+            while bit(r)? == 1 {
+                q += 1;
+            }
+            let mut rem = 0u64;
+            for _ in 0..k {
+                rem = (rem << 1) | bit(r)?;
+            }
+            prev = prev.wrapping_add((q << k) | rem);
+            out.push(prev);
+        }
+        Ok(out)
+    }
+
+    /// Encode `hashes` followed by a trailer, decode with both readers, and check
+    /// the values and that each reader stops exactly at the trailer.
+    fn check_roundtrip(hashes: &[u64]) {
+        let mut buf = Vec::new();
+        write_hashes(&mut buf, hashes).unwrap();
+        let trailer = [0xA5u8, 0x5A, 0xFF, 0x00];
+        buf.extend_from_slice(&trailer);
+        let mut expected = hashes.to_vec();
+        expected.sort_unstable();
+
+        let mut r = &buf[..];
+        assert_eq!(read_hashes(&mut r).unwrap(), expected);
+        assert_eq!(r, &trailer[..], "fast reader left source at wrong position");
+
+        let mut r2 = &buf[..];
+        assert_eq!(read_hashes_bitwise(&mut r2).unwrap(), expected);
+        assert_eq!(r2, &trailer[..]);
+    }
+
+    #[test]
+    fn test_read_hashes_random_densities() {
+        let mut rng = fastrand::Rng::with_seed(42);
+        // From near-full (k = 0..2) to very sparse (k ~ 60) sets.
+        for &(n, max) in &[
+            (1usize, u64::MAX),
+            (2, 3),
+            (100, 128),
+            (1000, 1 << 12),
+            (1000, 1 << 20),
+            (5000, u64::MAX / 100),
+            (20000, u64::MAX / 100),
+            (3, u64::MAX),
+            (50, u64::MAX),
+        ] {
+            let mut v: Vec<u64> = (0..n).map(|_| rng.u64(0..=max)).collect();
+            v.sort_unstable();
+            v.dedup();
+            check_roundtrip(&v);
+        }
+    }
+
+    #[test]
+    fn test_read_hashes_edge_cases() {
+        check_roundtrip(&[]);
+        check_roundtrip(&[0]);
+        check_roundtrip(&[u64::MAX]);
+        check_roundtrip(&[u64::MAX - 1, u64::MAX]);
+        // consecutive values: Rice parameter 0, all-unary stream
+        check_roundtrip(&(0..1000).collect::<Vec<u64>>());
+        // many tiny gaps then one huge one: a unary run of thousands of bits
+        let mut v: Vec<u64> = (0..10_000).collect();
+        v.push(1 << 40);
+        check_roundtrip(&v);
+    }
+
+    #[test]
+    fn test_read_hashes_back_to_back_blocks() {
+        let mut rng = fastrand::Rng::with_seed(7);
+        let blocks: Vec<Vec<u64>> = (0..20)
+            .map(|i| {
+                let mut v: Vec<u64> = (0..(i * 37 + 1)).map(|_| rng.u64(..)).collect();
+                v.sort_unstable();
+                v.dedup();
+                v
+            })
+            .collect();
+        let mut buf = Vec::new();
+        for b in &blocks {
+            write_hashes(&mut buf, b).unwrap();
+        }
+        let mut r = &buf[..];
+        for b in &blocks {
+            assert_eq!(&read_hashes(&mut r).unwrap(), b);
+        }
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn test_read_hashes_truncated_errors() {
+        let v: Vec<u64> = (0..500u64).map(|i| i * 1_000_003).collect();
+        let mut buf = Vec::new();
+        write_hashes(&mut buf, &v).unwrap();
+        for cut in [buf.len() - 1, buf.len() / 2, 3] {
+            let mut r = &buf[..cut];
+            assert!(read_hashes(&mut r).is_err(), "cut at {cut} should error");
+        }
+    }
+
+    /// Small `BufReader` capacities force hashes, unary runs and remainders to
+    /// straddle buffer refills; the reader must still decode identically and
+    /// stop exactly at the trailer.
+    #[test]
+    fn test_read_hashes_small_bufreader_capacities() {
+        let mut rng = fastrand::Rng::with_seed(11);
+        let mut sets: Vec<Vec<u64>> = vec![(0..300).collect(), vec![u64::MAX - 1, u64::MAX]];
+        let mut long_unary: Vec<u64> = (0..2000).collect();
+        long_unary.push(1 << 40);
+        sets.push(long_unary);
+        for &(n, max) in &[
+            (500usize, 1u64 << 16),
+            (2000, u64::MAX / 100),
+            (40, u64::MAX),
+        ] {
+            let mut v: Vec<u64> = (0..n).map(|_| rng.u64(0..=max)).collect();
+            v.sort_unstable();
+            v.dedup();
+            sets.push(v);
+        }
+        let trailer = [0xA5u8, 0x5A, 0xFF, 0x00, 0x42];
+        for v in &sets {
+            // two blocks back to back, then a trailer
+            let mut buf = Vec::new();
+            write_hashes(&mut buf, v).unwrap();
+            write_hashes(&mut buf, &v[..v.len() / 2]).unwrap();
+            buf.extend_from_slice(&trailer);
+            for cap in [1usize, 2, 3, 5, 7, 8, 9, 15, 16, 17, 64] {
+                let mut r = BufReader::with_capacity(cap, &buf[..]);
+                assert_eq!(&read_hashes(&mut r).unwrap(), v, "cap {cap}");
+                assert_eq!(read_hashes(&mut r).unwrap(), &v[..v.len() / 2], "cap {cap}");
+                let mut rest = Vec::new();
+                r.read_to_end(&mut rest).unwrap();
+                assert_eq!(rest, trailer, "cap {cap}: wrong position after block");
+            }
+        }
+    }
+
+    #[test]
+    fn test_read_hashes_truncated_small_buffer_errors() {
+        let v: Vec<u64> = (0..500u64).map(|i| i * 1_000_003).collect();
+        let mut buf = Vec::new();
+        write_hashes(&mut buf, &v).unwrap();
+        for cap in [1usize, 3, 8] {
+            let mut r = BufReader::with_capacity(cap, &buf[..buf.len() - 1]);
+            assert!(read_hashes(&mut r).is_err(), "cap {cap} should error");
+        }
+    }
 }
