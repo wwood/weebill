@@ -25,6 +25,11 @@ changes made in weebill.
   - **Caveats:** the 0.1-weight floor comes from these simulations, and real data has not been tested. Heterozygosity and collapsed repeats also give two rates in eukaryotes.
   - Tests `test_em_detect_missing_relatives`, `test_em_requires_repeat_tracking_database`, `reassign::tests::test_em_masks_relatives_repeats`, `test_fit_ztp_mixture`, `test_missing_relative_test_single_carrier_only`.
 
+### Changed
+
+- Faster Golomb-Rice decoding of sorted hash sets (`compress::read_hashes`), used when reading `.sylspc`/`.syldbc`, `.sylspr` and `.sylref`. The bit reader now decodes straight from the reader's buffer (`BufRead`), loading 64 bits at a time into a 128-bit accumulator and reading unary runs with `leading_ones` and remainders with one shift, instead of one call per bit. Bytes it loads but does not need are handed back unconsumed, so the reader still stops exactly after the last byte used and the format is unchanged. Decoding is ~3-3.7x faster (34 → 104 M hashes/s through a `BufReader`, 129 M/s from memory, at c=100 density), and `ref-compress --decompress` of 12 SRA `.sylspr` sketches (1.06 GB) went from 35-39 s to 24.8 s with byte-identical output. `read_hashes`, `decode_subset` and `read_genome_sketch` (all crate-internal) now take `BufRead`; public functions still accept any `Read`. Tests `compress::tests::*`, which also compare against the previous bit-at-a-time decoder and read through `BufReader`s of 1-64 bytes.
+- `ref-compress --decompress` is faster again: the novel hashes of a `.sylspr` (usually most of a sample) are already sorted, so decoding now sorts only the reference-explained and error k-mers and merges the two, instead of sorting everything; and each output `.sylsp` is written through a 4 MiB buffer rather than 8 KiB. On the same 12 sketches, 24.8 s → 22.3 s (−1.4 s from the merge, −1.1 s from the buffer), with byte-identical output. Test `refdelta::sketch_decompress::tests::test_merge_sorted_matches_sort`.
+
 ### Fixed
 
 - `profile`/`query --debug` no longer panic when run without `-u`: the debug line reporting the sample's estimated read identity unwrapped a value that only exists under `-u`.
