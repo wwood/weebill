@@ -295,7 +295,7 @@ fn compute_dense_survivors(
             if !seen.insert(gs.file_name.as_str()) {
                 log::error!(
                     "--two-stage on a raw --individual-records database is unsupported \
-                     (densification re-sketches whole files). Convert it with `sylph db-convert` \
+                     (densification re-sketches whole files). Convert it with `weebill db-convert` \
                      first (a .syl2db preserves individual records). Exiting."
                 );
                 std::process::exit(1);
@@ -639,7 +639,7 @@ pub fn contain(mut args: ContainArgs, pseudotax_in: bool) {
             std::process::exit(1);
         }
         if !args.pseudotax {
-            log::error!("Two-stage databases ({} or {}) are only supported for `sylph profile`, not `sylph query`. Exiting", TWO_STAGE_DB_SUFFIX, REPEAT_DB_SUFFIX);
+            log::error!("Two-stage databases ({} or {}) are only supported for `weebill profile`, not `weebill query`. Exiting", TWO_STAGE_DB_SUFFIX, REPEAT_DB_SUFFIX);
             std::process::exit(1);
         }
         log::info!(
@@ -771,7 +771,7 @@ pub fn contain(mut args: ContainArgs, pseudotax_in: bool) {
     if args.two_stage {
         if !args.pseudotax {
             log::error!(
-                "--two-stage is only supported for `sylph profile`, not `sylph query`. Exiting"
+                "--two-stage is only supported for `weebill profile`, not `weebill query`. Exiting"
             );
             std::process::exit(1);
         }
