@@ -4668,3 +4668,64 @@ fn test_transcriptome_database() {
     let cov: f64 = rows[1][5].parse().unwrap();
     assert!((6.5..9.5).contains(&cov), "{:?}", rows);
 }
+
+/// `--estimate-read-counts` counts the reads of each genome, however much of the
+/// sample is missing from the database: half of these reads come from a genome that
+/// is not in it.
+#[serial]
+#[test]
+fn test_estimate_read_counts_with_unknown_reads() {
+    fresh();
+    let dir = "./tests/results/test_sketch_dir";
+    fs::create_dir_all(dir).unwrap();
+    let known = format!("{}/known.fa.gz", dir);
+    let unknown = format!("{}/unknown.fa.gz", dir);
+    write_gz_fasta(&known, "known", &random_seq(500_000, 1));
+    write_gz_fasta(&unknown, "unknown", &random_seq(500_000, 2));
+    let reads = format!("{}/reads.fq", dir);
+    simulate_reads(&reads, &[(&known, 10.), (&unknown, 10.)], 3);
+
+    let rows = profile_tsv(&known, &reads, &["--estimate-read-counts"]);
+    assert_eq!(rows.len(), 2, "{:?}", rows);
+    let count: f64 = rows[1][3].parse().unwrap();
+    let expected = 10. * 500_000. / 150.;
+    assert!(
+        (count / expected - 1.).abs() < 0.2,
+        "estimated {} reads, expected {}",
+        count,
+        expected
+    );
+    fresh();
+}
+
+/// A genome loaded from two databases is reported once, exactly as if it had been
+/// loaded once, not twice at half the abundance.
+#[serial]
+#[test]
+fn test_profile_genome_loaded_twice() {
+    fresh();
+    let dir = "./tests/results/test_sketch_dir";
+    fs::create_dir_all(dir).unwrap();
+    let genomes = [format!("{}/a.fa.gz", dir), format!("{}/b.fa.gz", dir)];
+    write_gz_fasta(&genomes[0], "a", &random_seq(500_000, 1));
+    write_gz_fasta(&genomes[1], "b", &random_seq(500_000, 2));
+    let reads = format!("{}/reads.fq", dir);
+    simulate_reads(&reads, &[(&genomes[0], 6.), (&genomes[1], 3.)], 3);
+    Command::cargo_bin("weebill")
+        .unwrap()
+        .arg("sketch")
+        .arg("-g")
+        .args(&genomes)
+        .arg("-o")
+        .arg(format!("{}/db", dir))
+        .assert()
+        .success();
+    let db = format!("{}/db.syldb", dir);
+    let copy = format!("{}/copy.syldb", dir);
+    fs::copy(&db, &copy).unwrap();
+
+    let once = profile_tsv(&db, &reads, &[]);
+    assert_eq!(once.len(), 3, "{:?}", once);
+    assert_eq!(profile_tsv(&db, &reads, &[&copy]), once);
+    fresh();
+}

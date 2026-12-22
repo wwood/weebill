@@ -1045,8 +1045,7 @@ pub fn contain(mut args: ContainArgs, pseudotax_in: bool) {
                     if args.estimate_read_counts {
                         thing.seq_abund = Some(
                             (thing.final_est_cov * thing.genome_sketch.gn_size as f64
-                                / sequence_sketch.mean_read_length
-                                * bases_explained)
+                                / sequence_sketch.mean_read_length)
                                 .round(),
                         );
                     } else {
@@ -1354,13 +1353,14 @@ fn derep_if_reassign_threshold<'a>(
 
     let mut gn_sketch_to_contain = FxHashMap::default();
     for result in results_old.iter() {
-        gn_sketch_to_contain.insert(result.genome_sketch, result);
+        gn_sketch_to_contain.insert(result.genome_sketch as *const GenomeSketch as usize, result);
     }
 
     let threshold = f64::powf(ani_thresh, k as f64);
     let mut return_vec = vec![];
     for result in results_new.into_iter() {
-        let old_res = &gn_sketch_to_contain[result.genome_sketch];
+        let old_res =
+            &gn_sketch_to_contain[&(result.genome_sketch as *const GenomeSketch as usize)];
         let num_kmer_reassign = old_res
             .containment_index
             .0
@@ -1762,16 +1762,16 @@ fn winner_table<'a>(
                 res.genome_sketch.file_name,
                 res.genome_sketch.first_contig_name
             );
-            sketch_to_index.insert(res.genome_sketch, i);
+            sketch_to_index.insert(res.genome_sketch as *const GenomeSketch as usize, i);
         }
         (0..results.len()).into_par_iter().for_each(|i| {
             let res = &results[i];
             let mut reassign_edge_map = FxHashMap::default();
             for kmer in res.genome_sketch.genome_kmers.iter() {
                 let value = kmer_to_genome_map[kmer].1;
-                if value != res.genome_sketch {
+                if !std::ptr::eq(value, res.genome_sketch) {
                     let edge_count = reassign_edge_map
-                        .entry((sketch_to_index[value], i))
+                        .entry((sketch_to_index[&(value as *const GenomeSketch as usize)], i))
                         .or_insert(0);
                     *edge_count += 1;
                 }
@@ -2046,7 +2046,7 @@ fn get_stats<'a>(
             }
             if winner_map.is_some() {
                 let map = &winner_map.unwrap();
-                if map[kmer].1 != genome_sketch {
+                if !std::ptr::eq(map[kmer].1, genome_sketch) {
                     kmers_lost_count += 1;
                     continue;
                 }

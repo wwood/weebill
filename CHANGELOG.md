@@ -5,6 +5,16 @@ changes made in weebill.
 
 ## Unreleased
 
+### Fixed
+
+- `profile --estimate-read-counts` no longer underestimates read counts. A genome's count was its coverage times its size over the read length, wrongly multiplied by the fraction of the sample's reads explained by the database, so counts fell further short the more of the sample was unknown. Ported from sylph 1.1.0. Test `test_estimate_read_counts_with_unknown_reads`.
+- `profile` reports a genome that is loaded twice (e.g. from two `.syldb` files) once, rather than twice at half the abundance each. Ported from sylph 1.1.0 ([sylph #95](https://github.com/bluenote-1577/sylph/pull/95), by @zhfanrui), as is the speedup below. Test `test_profile_genome_loaded_twice`.
+- The `profile`/`query` `--sample-threads` help gives the actual default, the number of samples up to the number of threads.
+
+### Changed
+
+- Winner-take-all k-mer reassignment in `profile` is faster: genome sketches are compared by address rather than by value, which compared every k-mer of a genome once per k-mer. Profiling a simulated two-species sample against four *Escherichia* genomes went from 0.05 s to 0.01 s, with identical output.
+
 ## Version 0.5.0
 
 ### Added
