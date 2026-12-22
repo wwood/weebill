@@ -5,7 +5,6 @@ edition = "2021"
 description = "Fast and precise species-level metagenomic profiling (ANI querying + taxonomic profiling), a fork of sylph"
 license = "MIT"
 repository = "https://github.com/wwood/weebill"
-homepage = "https://github.com/wwood/weebill"
 readme = "README.md"
 # Test data and images would push the published crate over the crates.io 10 MiB limit.
 exclude = ["test_files/", "assets/", "*.png"]
