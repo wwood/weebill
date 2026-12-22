@@ -5,6 +5,8 @@ changes made in weebill.
 
 ## Unreleased
 
+## Version 0.5.0
+
 ### Added
 
 - `--transcriptomes` (and list file `--tl`) for `sketch`, `db-convert` and `db-add` (`db-add` takes `--transcriptomes` only): sketch an assembled transcriptome as one database entry with every k-mer taken to be single-copy. Splice variants of one locus share exons, so as a genome (`-g`) a k-mer in several isoforms is a repeat: dropped from the counted k-mers and, in a `.syl3db`, masked from other genomes' EM fits. In a test transcriptome of 40 four-exon genes with three isoforms each, genome mode kept 15 sampled k-mers and transcriptome mode 2,075. A transcriptome entry keeps each distinct k-mer once (at its first occurrence, for `--min-spacing`), records no repeats, and its size is its total length scaled by its distinct/total sampled k-mer ratio (481 kbp for the 480 kbp of distinct exons, rather than 1.2 Mbp). 10x reads from the genes profile at ANI 99.98 and the expected k-mer coverage. Genome sketching is unchanged (`sketch::select_kmers`, `SeqKind`). Test `test_transcriptome_database`.
