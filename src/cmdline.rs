@@ -680,7 +680,7 @@ pub struct ContainArgs {
     #[clap(
         short = 's',
         long = "sample-threads",
-        help = "Number of samples to be processed concurrently. Default: (# of total threads / 3) + 1 for profile, 1 for query"
+        help = "Number of samples to be processed concurrently. Default: the number of input samples, up to the number of threads"
     )]
     pub sample_threads: Option<usize>,
     #[clap(long = "trace", help = "Trace output (caution: very verbose)")]
