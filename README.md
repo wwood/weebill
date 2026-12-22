@@ -2,24 +2,30 @@
   <img src="https://raw.githubusercontent.com/wwood/weebill/main/weebill.png" alt="weebill logo" width="50%" />
 </p>
 
-**Weebill** is a fork of [sylph](https://github.com/bluenote-1577/sylph), the fast and precise
-species-level metagenomic profiler (ANI querying + taxonomic profiling). See the
-[sylph repository](https://github.com/bluenote-1577/sylph) and
-[sylph documentation](https://sylph-docs.github.io/) for the underlying method. Weebill maintains compatibility with sylph's command-line interface and sketch formats where possible. 
+**Weebill** is a fast species-level metagenomic profiler based on
+[sylph](https://github.com/bluenote-1577/sylph). Give it sequencing reads and a database
+of reference genomes to estimate species abundances and average nucleotide identity (ANI).
+It can also estimate ANI between sequence sets using the `query` command.
 
-Weebill is currently in development and is experimental. Efforts are made to contribute improvements back upstream to sylph, but some features are beyond its scope. Several such contributions have already landed: **sylph v1.0.0 merged weebill's two-stage `.syl2db` database/profiling format** (as `convert-db-two-screen`, crediting weebill in its changelog), along with weebill's multi-threaded read sketching and seeded, deterministic read deduplication. Those are therefore no longer differences between the two tools — see [Changes in the weebill fork](#changes-in-the-weebill-fork) for what still is, as of sylph v1.0.0.
+Weebill extends sylph with smaller sample sketches, expandable databases, faster screening
+of small genomes, and experimental methods for resolving closely related genomes. It is
+under active development. See the [sylph documentation](https://sylph-docs.github.io/)
+for the underlying profiling method.
 
 ## Contents
 
 - [Installation](#installation)
+- [Quick start](#quick-start)
+- [Understanding the results](#understanding-the-results)
+- [Sketch and database formats](#sketch-and-database-formats)
 - [Usage examples](#usage-examples)
-  - [From reads to a profile (two-stage)](#from-reads-to-a-profile-two-stage)
   - [Pre-sketching samples](#pre-sketching-samples)
   - [Adding genomes to a `.syl2db`](#adding-genomes-to-a-syl2db)
   - [Assembled transcriptomes as database entries](#assembled-transcriptomes-as-database-entries)
   - [Sharding a `.syl2db` for container images](#sharding-a-syl2db-for-container-images)
   - [Pooling samples with `profile --merge`](#pooling-samples-with-profile---merge)
   - [Reference-delta samples with `profile --reference`](#reference-delta-samples-with-profile---reference)
+  - [Profiling closely related genomes](#profiling-closely-related-genomes)
 - [Changes in the weebill fork](#changes-in-the-weebill-fork)
 - [Minor changes since the fork](#minor-changes-since-the-fork)
 - [Development](#development)
@@ -36,7 +42,7 @@ chmod +x weebill
 ```
 
 Alternatively, build from source with the [Rust toolchain](https://www.rust-lang.org/tools/install)
-(`cargo`). Install the `weebill` binary straight from GitHub:
+(`cargo`). Install the published `weebill` crate from crates.io:
 
 ```sh
 cargo install weebill
@@ -51,81 +57,124 @@ cd weebill
 cargo install --path .
 ```
 
-## Usage examples
-
-Weebill has a two-step model: **sketch** sequences into compact indexes, then **profile** (or
-**query**) those indexes. Reads become *sample* sketches; genomes become a *database* sketch.
-The examples below assume `weebill` is on your `PATH`; add `-t <threads>` to any command to
-parallelise.
+## Quick start
 
 ### From reads to a profile (two-stage)
 
-This is the recommended everyday workflow: build the two-stage database once, then profile reads
-straight against it. `profile --two-stage` takes raw fastq and sketches it in memory, so no sample
-sketch files are needed — and two-stage profiling is much faster and uses far less RAM than a
-standard profile (see [Changes in the weebill fork](#changes-in-the-weebill-fork)).
+Weebill uses **sketches**, compact representations of sequence k-mers, to compare reads
+with reference genomes. The recommended workflow is to prepare a two-stage database once
+and profile each sample against it. A two-stage database lets Weebill screen all genomes
+using a sparse sketch, then load the detailed sketches of candidate genomes. This reduces
+memory use and speeds up profiling.
+
+**1. Prepare a reference database** (once per set of reference genomes).
+
+Build a database directly from genome FASTA files:
 
 ```sh
-# 1. Get a standard database sketch (.syldb) -- ONCE.
-#    Either download a pre-built one (e.g. GTDB) from the sylph pre-built databases page:
-#      https://sylph-docs.github.io/pre%E2%80%90built-databases/
-#    or sketch your own genomes:
-weebill sketch -g genomes/*.fa -o gtdb
-
-# 2. Convert it into a two-stage seekable database (-> gtdb.syl2db) -- ONCE.
-weebill db-convert gtdb.syldb -o gtdb
-
-# 3. Profile reads directly: relative abundance + ANI per detected species (TSV to stdout).
-#    single-end (repeat -r for more samples; -t sets threads):
-weebill profile --two-stage gtdb.syl2db -r sampleA.fastq.gz -r sampleB.fastq.gz -t 16 > profile.tsv
-#    paired-end (-1/-2 pair up positionally):
-weebill profile --two-stage gtdb.syl2db -1 sampleA_1.fq.gz -2 sampleA_2.fq.gz > profile.tsv
-#    interleaved paired-end:
-weebill profile --two-stage gtdb.syl2db --interleaved sampleA.fq.gz > profile.tsv
+weebill db-convert -g genomes/*.fa -o gtdb
 ```
 
-Each read input becomes its own sample (its own set of rows in the output). Raw *fastq* may also be
-given positionally (`weebill profile --two-stage gtdb.syl2db sampleA.fastq.gz`), but a positional
-*fasta* is read as a genome rather than a sample, so raw fasta reads must be given with `-r`;
-`-r`/`-1`/`-2`/`--interleaved` are unambiguous and are the only way to specify paired input.
-Passing a `.syl2db` implies `--two-stage`, so the flag is optional when the database is a two-stage
-one. `-u`/`--estimate-unknown`, `--merge`/`-S` (see
-[pooling](#pooling-samples-with-profile---merge)) and `-o` all apply as usual.
+Alternatively, download a standard `.syldb` database from the
+[sylph pre-built databases page](https://sylph-docs.github.io/pre%E2%80%90built-databases/)
+(e.g. GTDB), and convert it:
 
-One thing to watch when sketching on the fly: **`-c` must be no larger than the database's dense
-`-c`.** Reads are sketched with `profile`'s own `-c` (default `200`) and `-k` (default `31`), which
-are ignored for pre-sketched inputs. The pre-built sylph databases and `weebill sketch`'s default are
-`-c 200`, so the default matches; but with a denser database — e.g. `-c 50` — the default `-c 200`
-*skips* that sample, logging an error to stderr while the run still exits 0 with no rows for it. Pass
-a matching or smaller `-c` (e.g. `-c 50` for a `-c 50` database); `weebill inspect gtdb.syl2db`
-reports the database's `c` and `k`.
+```sh
+weebill db-convert gtdb.syldb -o gtdb
+```
 
-A `.syl2db` built by upstream sylph (`sylph convert-db-two-screen`) is read directly, so a
-sylph-built or hosted two-stage database needs no conversion. The only difference between the two
-tools' files is the whole-file checksum weebill stores in the header, so `weebill inspect` reports
-`checksum: absent` for a sylph-built one instead of verifying it; sylph 1.0 does not read
-weebill-built ones in the other direction. `db-convert` also answers to sylph's name for it,
-`convert-db-two-screen`.
+Both commands produce `gtdb.syl2db`. If you already have a `.syl2db` from Weebill or
+sylph, you can use it directly.
 
-Very small genomes — plasmids, phage, short contigs — have few k-mers at the stage-1 screen rate
-(`--screen-c`, default 3000): a 50 kbp plasmid has ~17, so its screen ANI is noise. Weebill handles
-this on the **reader** side. `db-convert`/`db-add` store every genome at strictly the nominal
-`--screen-c` (`--small-genome-screen profile`, the default), so a database mixing, say, 100,000 viral
-genomes with a few thousand prokaryotic ones keeps a small, fast stage-1 index. `profile` then
-finds the genomes left with fewer than `--screen-small-genomes` stored screen k-mers (default 50,
-the same per-genome minimum as sylph 1.0's `--min-sparse-kmers`) when it opens the database, reads
-each one's 50 smallest k-mers back out of its dense block, and intersects those with the sample
-directly. The result is the same screen — identical per-genome k-mer counts, matches and survivors —
-as the older approach, `--small-genome-screen loosen` (upstream sylph's behaviour), which instead
-stores the floor in the index and widens the whole index to the densest rate any genome needed, so
-one tiny genome slows the screen of every sample. In a benchmark of 2,000 GTDB genomes plus 100,000
-vOTUs the reader approach had full recall, a 3x smaller index and a stage-1 screen 8-11x faster
-than `loosen`, at a cost of ~10 ms per sample. `--screen-small-genomes 0` turns the reader off, and
-it is a no-op on databases already built with a floor (`loosen`, or built by sylph), so those
-profile as before. `--min-sparse-kmers` now only matters with `--small-genome-screen loosen`.
-`db-add` recovers the nominal `--screen-c` from the genomes already in the database, so genomes
-added to a `loosen` database are still selected at that rate rather than at the denser one recorded
-in the file.
+**2. Profile your reads** (once per sample or batch of samples).
+
+Choose the command that matches your input:
+
+```sh
+# Single-end reads (two separate samples)
+weebill profile gtdb.syl2db -r sampleA.fastq.gz -r sampleB.fastq.gz -t 8 > profile.tsv
+
+# Paired-end reads (one sample)
+weebill profile gtdb.syl2db -1 sampleA_1.fq.gz -2 sampleA_2.fq.gz -t 8 > profile.tsv
+
+# Interleaved paired-end reads (one sample)
+weebill profile gtdb.syl2db --interleaved sampleA.fq.gz -t 8 > profile.tsv
+```
+
+Each command sketches the reads in memory and writes a tab-separated profile to
+`profile.tsv`. Use `-t` (or `--threads`) to set the number of threads, and
+`-o profile.tsv` as an alternative to shell redirection.
+
+Input and database options:
+
+- Each single-end file or pair of files is a separate sample. Multiple `-1` and `-2` files
+  are paired in order. Use `--merge` to [pool inputs](#pooling-samples-with-profile---merge).
+- FASTQ files can also be passed positionally. For FASTA reads, use `-r` explicitly,
+  because positional FASTA inputs are treated as reference genomes.
+- A `.syl2db` automatically enables two-stage profiling. Explicitly passing `--two-stage`
+  is optional.
+- Use `-u` to estimate true coverage and account for unknown sequence in the sample.
+
+### Sketch parameters
+
+Sample and database sketches must use the same k-mer length (`-k`, default 31).
+The sample's subsampling rate (`-c`, default 200) must be less than or equal to the
+database's dense `-c`. Smaller values of `-c` retain more k-mers.
+
+For example, if you build a denser database with `-c 50`, profile raw reads with
+`-c 50` (or smaller). Otherwise, the sample may be skipped with an error in the log
+and no output rows, even though the command exits successfully.
+
+```sh
+weebill inspect gtdb.syl2db
+```
+
+This reports the database's `c` and `k` values, among other metadata. Pre-sketched
+samples carry their own `c` and `k`; profiling options cannot change them.
+
+For a full list of options, run `weebill --help` or `weebill profile --help`.
+
+## Understanding the results
+
+The output of `profile` is a TSV with one row per reported reference genome per sample.
+Some of the main columns are:
+
+| Column | Meaning |
+| --- | --- |
+| `Sample_file` | Input sample name. |
+| `Genome_file` | Matching reference genome. |
+| `Taxonomic_abundance` | Estimated relative abundance (%) among detected organisms, based on coverage. |
+| `Sequence_abundance` | Estimated percentage of detected sequence attributable to the organism, accounting for genome size. With `-u`, this is scaled to include estimated unknown sequence. |
+| `Adjusted_ANI` | Estimated ANI (%) after correcting for incomplete coverage. |
+| `Eff_cov` | Estimated effective k-mer coverage. With `-u`, this becomes `True_cov`. |
+| `Shared_only_with` | Other candidate genomes sharing all observed k-mers of this genome when no unique k-mers were found. `NA` otherwise. |
+
+The default minimum adjusted ANI for profiling is 95%. The `query` command instead
+reports containment-based ANI estimates against individual references, with a default
+minimum of 90%. For example, `weebill query gtdb.syldb -r sampleA.fastq.gz` queries reads
+against the standard database.
+
+## Sketch and database formats
+
+| Format | Contents and typical use |
+| --- | --- |
+| `.syldb`, `.syldbc` | Standard genome database sketch (legacy or compressed). Use for `query`, `profile`, or conversion to a two-stage database. |
+| `.syl2db` | Seekable two-stage database for routine profiling. |
+| `.syl3db` | Two-stage database with repeat tracking, required for `profile --reassign em`. |
+| `.sylsp`, `.sylspc` | Sample sketch (legacy or compressed). Use the compressed format for reusable sketches and pooling. |
+| `.sylspr` | Losslessly reference-compressed sample sketch. Requires its original `.sylref` for decoding. |
+| `.sylref` | Shared reference for compressing and decoding `.sylspr` samples. |
+
+Weebill can read sylph's `.syl2db` files, including hosted databases, without conversion.
+Sylph 1.0 cannot read Weebill's checksummed `.syl2db` files or its `.syl3db` format.
+The command `weebill inspect` verifies a Weebill database's checksum and reports
+`checksum: absent` for a sylph-built database. `db-convert` is also available under
+sylph's command name, `convert-db-two-screen`.
+
+Some older Weebill compressed and two-stage formats require regeneration to work with
+current versions. See the [changelog](CHANGELOG.md) for format version changes.
+
+## Usage examples
 
 ### Pre-sketching samples
 
@@ -148,8 +197,8 @@ weebill profile --two-stage gtdb.syl2db sketches/*.sylspc > profile.tsv
 Compressed sample sketches are smaller on disk than the legacy `.sylsp` format and are read
 transparently by `profile`, `query`, and `inspect`. A pre-sketched sample carries its own `-c`, so
 `profile`'s `-c` does not apply to it; it must still be no sparser than the database (sketch with
-`-c 200` or smaller for a `-c 200` database). Swap `profile` for `query` (against `gtdb.syldb`) to
-get nearest-neighbour containment ANI instead of a profile.
+`-c 200` or smaller for a `-c 200` database). Use `query` with the standard database
+(`gtdb.syldb`) to estimate containment ANI.
 
 ### Adding genomes to a `.syl2db`
 
@@ -170,7 +219,8 @@ weebill db-add -D gtdb.syl2db -g new_genomes/*.fa
 weebill db-add -D gtdb.syl2db -g new_genomes/*.fa -o gtdb_plus
 ```
 
-The result is what converting all the genomes at once would have produced. Genomes are keyed by
+The result is equivalent to converting all the genomes at once. For a repeat-tracking
+`.syl3db`, supply new genomes as FASTA so repeat information can be retained. Genomes are keyed by
 file name, so re-adding one is an error (`--skip-existing` ignores those already present), and
 in-place updates go through a temp file and a rename so an interrupted run leaves the original
 database intact.
@@ -182,8 +232,9 @@ fragments of each locus, so much of its sequence appears more than once. Sketche
 (`-g`), every k-mer seen more than once counts as a repeat: it is left out of the counted k-mers
 and, in a `.syl3db`, masked out of other genomes' `--reassign em` coverage fits. For a
 transcriptome, that drops most of the shared exons. Give transcriptomes with `--transcriptomes`
-(or a list file with `--tl`) instead, to `sketch`, `db-convert` or `db-add`. Each file is then one
-database entry in which every k-mer is taken to be single-copy: a k-mer seen in several
+(or a list file with `--tl`, available on `sketch` and `db-convert`) to `sketch`, `db-convert`
+or `db-add`. Each file is then one database entry in which every k-mer is treated as
+single-copy. A k-mer seen in several
 transcripts is kept once, and no repeats are recorded. The entry's size is its total length
 scaled by its ratio of distinct to total sampled k-mers, an estimate of its non-redundant
 sequence. Genomes and transcriptomes can be mixed in one database:
@@ -263,9 +314,42 @@ weebill profile gtdb.syldb sketches_ref/*.sylspr --reference gtdb.sylref > profi
 give the output directory with `-d`. The profile produced is identical to profiling the
 uncompressed samples — reference-delta compression is lossless.
 
+### Profiling closely related genomes
+
+By default, Weebill uses sylph's winner-take-all method to assign each shared k-mer
+to the candidate genome with the highest ANI. If closely related organisms occur in
+the same sample, this can inflate the estimated coverage of one and underestimate the
+other.
+
+An experimental alternative, `--reassign em`, uses expectation-maximisation (EM) to
+estimate coverage and split shared k-mer counts among candidate genomes. It requires
+a repeat-tracking `.syl3db` built from the original FASTA files.
+
+```sh
+weebill db-convert -g genomes/*.fna.gz -o db.syl3db
+weebill profile db.syl3db -r sampleA.fastq.gz --reassign em > profile_em.tsv
+```
+
+Keep the default winner-take-all method for general-purpose profiling. EM can improve
+estimates for co-occurring relatives, but it can also perform worse in some cases.
+
+With EM, `--detect-missing-relatives` adds an experimental test for a co-occurring
+relative absent from the database. It fits two coverage rates to the genome's k-mers
+that no other reported genome carries and adds `Missing_relative` and supporting
+mixture statistics to the output. When flagged, the low rate estimates the reported
+genome's own coverage and the difference between the rates estimates the relative's
+coverage. The test has been evaluated on simulated reads, with limitations for very
+low coverage, very closely related strains, and heterozygous or repeat-rich eukaryotes.
+See [benchmark details](CHANGELOG.md#unreleased).
+
 ## Changes in the weebill fork
 
-The binary is installed as `weebill`. Weebill changes:
+Weebill aims to maintain compatibility with sylph's command-line interface and sketch
+formats where possible. Several improvements from Weebill were incorporated into
+sylph v1.0.0, including two-stage databases, multi-threaded read sketching, and seeded,
+deterministic read deduplication. The following features distinguish Weebill from
+sylph v1.0.0. Features added after the latest release are listed under
+[Unreleased in the changelog](CHANGELOG.md#unreleased).
 
 - **Growable two-stage databases** — `weebill db-add` adds genomes to an existing `.syl2db`
   without rebuilding it (sylph has no equivalent; growing a database there means re-running
@@ -273,33 +357,22 @@ The binary is installed as `weebill`. Weebill changes:
   coded, so the existing blocks are copied through byte for byte and the new ones appended; only the
   small stage-1 screen index is rebuilt (its pooled MPHF cannot absorb new keys). The result is
   identical to converting all the genomes at once. See [Adding genomes to a `.syl2db`](#adding-genomes-to-a-syl2db).
-- **Small genomes screened at profile time** — sylph 1.0's `convert-db-two-screen` keeps small
-  genomes (viruses, plasmids, short contigs) visible by giving each at least `--min-sparse-kmers`
-  (default 50) stage-1 screen k-mers, which widens the whole screen index to the densest rate any
-  of them needed and so slows stage 1 for every sample. Weebill's `db-convert`/`db-add` instead
-  default to `--small-genome-screen profile`, which stores no such floor: the index stays at the
-  nominal `--screen-c`, and `profile --screen-small-genomes` (default 50) reads those genomes'
-  smallest k-mers back out of their dense blocks when the database is opened and screens them
-  directly. It gives the
-  same survivors as the sylph approach, with a smaller index and a faster stage 1. sylph's behaviour
-  is still available as `--small-genome-screen loosen`, and a sylph-built database, which already
-  carries the floor, profiles unchanged. See
-  [the two-stage notes](#from-reads-to-a-profile-two-stage) above.
-- **Coverage-aware k-mer reassignment (opt-in)** — `profile --reassign em` replaces sylph's
-  winner-take-all handling of k-mers shared between candidate genomes (all of a shared k-mer's count
-  goes to the highest-ANI genome) with an EM that estimates each genome's coverage and k-mer presence
-  rate, then splits each shared k-mer's count between the genomes consistent with it. This avoids
-  inflating the winner's coverage and starving a co-occurring relative (e.g. E. coli + E.
-  fergusonii) of the k-mers it shares. The default is still `winner-take-all`. It needs a `.syl3db`:
-  a `.syl2db` that also records each genome's repeated k-mers, so they can be kept out of other
-  genomes' coverage fits. Build one from FASTA with
-  `weebill db-convert -g genomes/*.fna.gz -o db.syl3db` (or `--gl list.txt`). Upstream sylph cannot
-  read a `.syl3db`, hence the separate suffix; `db-convert` writes a sylph-compatible `.syl2db`
-  (without repeats) unless the output name ends in `.syl3db`.
-  `--detect-missing-relatives` adds a test for a relative in the sample
-  but missing from the database: it fits two coverage rates to the genome's k-mers that no other
-  reported genome carries, and reports the rates (low = the genome's own coverage, high - low = the
-  relative's) and a `Missing_relative` yes/no call.
+- **Small genomes screened at profile time** — at the default stage-1 subsampling rate
+  (`--screen-c 3000`), viruses, plasmids and short contigs may have very few sampled
+  k-mers. Weebill keeps the stage-1 index at the nominal rate and loads additional k-mers
+  for these genomes when the database is opened (`--screen-small-genomes 50` by default).
+  In a benchmark of 2,000 GTDB genomes and 100,000 viral operational taxonomic units
+  (vOTUs), this had full recall, a 3× smaller index and an 8–11× faster stage-1 screen
+  than storing the per-genome floor in the index, at a cost of about 10 ms per sample.
+  The older approach is available with `db-convert --small-genome-screen loosen`
+  (`--min-sparse-kmers` controls its floor). Use `profile --screen-small-genomes 0`
+  to disable the reader-side screen. Databases already built with the floor, including
+  sylph databases, profile as before. See [version 0.4.0](CHANGELOG.md#version-040)
+  for implementation details.
+- **Coverage-aware k-mer reassignment (opt-in)** — EM estimates each candidate genome's
+  coverage and k-mer presence rate, then splits shared k-mer counts among the candidates.
+  The associated `.syl3db` format tracks repeats so that they can be excluded from
+  coverage estimation. See [Profiling closely related genomes](#profiling-closely-related-genomes).
 - **Ambiguous genomes flagged** — `profile` output (either `--reassign` mode) has a
   `Shared_only_with` column after `Contig_name`, naming any candidate that carries every k-mer of
   the genome found in the sample when none of the genome's own k-mers were found, so the two cannot
