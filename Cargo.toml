@@ -28,8 +28,8 @@ fxhash = "0"
 boomphf = { version = "0.6", features = ["serde"] }
 clap = { version = "3", features = ["derive"] }
 flate2 = { version = "1.0.17", features = ["zlib-ng"], default-features = false }
-zstd = "0.13"
-statrs="0.18"
+zstd = "0.14"
+statrs="0.19"
 nalgebra="0"
 # Pinned to 0.9 to match scalable_cuckoo_filter 0.5's Rng trait, so the dedup
 # filters can be given a fixed-seed StdRng for reproducible sketching.
@@ -49,7 +49,7 @@ tikv-jemallocator = "0"
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
-serial_test = "3"
+serial_test = "4"
 # Read gzipped genomes when simulating reads in integration tests.
 flate2 = "1.0.17"
 
