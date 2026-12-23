@@ -1334,7 +1334,6 @@ dependencies = [
  "predicates",
  "rand 0.9.5",
  "rayon",
- "regex",
  "scalable_cuckoo_filter",
  "serde",
  "serde_json",

@@ -1,4 +1,3 @@
-use assert_cmd::prelude::*; // Add methods on commands
 use fxhash::FxHashMap;
 use weebill::compress;
 use weebill::refdelta;
@@ -532,12 +531,14 @@ fn compress_detection_does_not_collide_with_legacy() {
     assert!(!compress::peek_is_compressed(&mut slice2).unwrap());
 }
 
+#[test]
+#[cfg(target_arch = "x86_64")]
 fn test_hash() {
     let key = 19238239812933123;
     println!("{}", format!("{key:b}"));
     let h = seeding::mm_hash64(key);
     println!("{}", format!("{h:b}"));
-    let rev = seeding::rev_hash_64(h);
+    let rev = seeding::rev_mm_hash64(h);
     println!("{}", format!("{rev:b}"));
     assert!(rev == key);
 
