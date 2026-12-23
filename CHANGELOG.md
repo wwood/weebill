@@ -5,6 +5,10 @@ changes made in weebill.
 
 ## Unreleased
 
+### Fixed
+
+- `profile` and `query` no longer skip raw reads whose `-c` is larger than the database's (dense) `-c`, which they did with only a logged error, printing a header-only profile and exiting 0. The default `-c 200` therefore gave an empty profile against any denser database, such as a `-c 100` `.syl2db`. Raw reads are now sketched at the database's `-c`, with a warning. A pre-sketched sample sparser than the database cannot be re-sketched, and is now an error with a non-zero exit, rather than being skipped despite the log saying "Exiting". Test `test_raw_reads_default_c_against_denser_database`; `test_two_stage_profile_raw_reads` updated.
+
 ## Version 0.6.0
 
 ### Added

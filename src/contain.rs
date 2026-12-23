@@ -1957,33 +1957,39 @@ fn get_seq_sketch_with_meta(
             }
         };
         if read_sketch.c > genome_c {
-            error!("{} value of -c is {}; this is greater than the smallest value of -c = {} for a genome sketch. Exiting.", read_file, read_sketch.c, genome_c);
-            return None;
+            // A pre-sketched sample cannot be re-subsampled more densely, so it cannot be
+            // compared. Fail loudly rather than skipping it and printing an empty profile.
+            error!("{} value of -c is {}; this is greater than the smallest value of -c = {} for a genome sketch. Re-sketch the sample with -c {} or lower. Exiting.", read_file, read_sketch.c, genome_c, genome_c);
+            std::process::exit(1);
         } else if read_sketch.c < genome_c {
             info!("{} value of -c for reads is {}; this is smaller than the -c for a genome sketch. Using the larger -c {} instead.", read_file, read_sketch.c,  genome_c);
         }
 
         Some((read_sketch, meta))
     } else {
-        if args.c > genome_c {
-            info!("{} value of -c for reads is {}; this is smaller than the -c for a genome sketch. Using the larger -c {} instead.", read_file[0], args.c,  genome_c);
-        }
-        if genome_c < args.c {
-            error!("{} error: value of -c for contain = {} -- greater than the smallest value of -c for a genome sketch = {}. Continuing without sketching.", read_file[0], args.c, genome_c);
-            None
-        } else if genome_k != args.k {
+        // Raw reads are sketched here, so they can always be sketched at a rate the
+        // database can be compared against. Previously a -c larger than the database's
+        // (e.g. the default -c 200 against a c=100 database) logged an error, skipped the
+        // sample and exited 0 with an empty profile.
+        let read_c = if args.c > genome_c {
+            warn!("{}: -c {} for reads is greater than the -c {} of the genome sketches; sketching reads at -c {} instead.", read_file[0], args.c, genome_c, genome_c);
+            genome_c
+        } else {
+            args.c
+        };
+        if genome_k != args.k {
             error!(
                 "{} -k {} is not equal to -k {} found in sketches. Continuing without sketching.",
                 read_file[0], args.k, genome_k
             );
             None
         } else if read_file.len() == 1 {
-            sketch_sequences_needle(read_file[0], args.c, args.k, None, false, false)
+            sketch_sequences_needle(read_file[0], read_c, args.k, None, false, false)
         } else if read_file.len() == 2 {
             sketch_pair_sequences(
                 read_file[0],
                 read_file[1],
-                args.c,
+                read_c,
                 args.k,
                 None,
                 false,
@@ -1993,7 +1999,7 @@ fn get_seq_sketch_with_meta(
         } else if read_file.len() == 3 {
             sketch_interleaved_sequences(
                 read_file[0],
-                args.c,
+                read_c,
                 args.k,
                 None,
                 false,

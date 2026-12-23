@@ -1611,9 +1611,8 @@ fn test_two_stage_profile_raw_reads() {
         "omitting --two-stage for a .syl2db changed the profile"
     );
 
-    // A sample sketched sparser than the database's dense -c cannot be compared
-    // against it: the run succeeds but that sample contributes no rows (README
-    // documents passing a matching -c).
+    // Raw reads with a -c sparser than the database's dense -c are sketched at the
+    // database's -c instead. They used to be skipped, leaving a header-only profile.
     let mut cmd = Command::cargo_bin("weebill").unwrap();
     let output = cmd
         .arg("profile")
@@ -1626,12 +1625,10 @@ fn test_two_stage_profile_raw_reads() {
         .output()
         .expect("Output failed");
     assert!(output.status.success());
-    let too_sparse = str::from_utf8(&output.stdout).expect("not UTF-8");
     assert_eq!(
-        too_sparse.lines().count(),
-        1,
-        "expected a header-only profile when -c exceeds the database -c, got: {}",
-        too_sparse
+        rows_without_sample(str::from_utf8(&output.stdout).expect("not UTF-8")),
+        rows_without_sample(&raw),
+        "-c larger than the database -c should sketch reads at the database -c"
     );
 }
 
@@ -4866,4 +4863,67 @@ fn test_inspect_genomes_syl2db() {
         assert!(!listed.contains("species:"));
         assert!(!listed.contains("distinctive_kmers:"));
     }
+}
+
+/// Raw reads given to `profile`/`query` with the default `-c 200` against a c=100
+/// database are sketched at the database's -c. They used to be skipped with a logged
+/// error, giving a header-only profile and exit status 0. A pre-sketched sample that
+/// is sparser than the database cannot be re-sketched, so it is a hard error.
+#[serial]
+#[test]
+fn test_raw_reads_default_c_against_denser_database() {
+    fresh();
+    let dir = "./tests/results/test_sketch_dir";
+    fs::create_dir_all(dir).unwrap();
+    let genome = format!("{}/g.fa.gz", dir);
+    write_gz_fasta(&genome, "g", &random_seq(500_000, 1));
+    let reads = format!("{}/reads.fq", dir);
+    simulate_reads(&reads, &[(&genome, 10.)], 3);
+    Command::cargo_bin("weebill")
+        .unwrap()
+        .args(["sketch", "-c", "100", "-g", &genome, "-o"])
+        .arg(format!("{}/db", dir))
+        .assert()
+        .success();
+    let db = format!("{}/db.syldb", dir);
+    Command::cargo_bin("weebill")
+        .unwrap()
+        .args(["db-convert", &db, "-o"])
+        .arg(format!("{}/db.syl2db", dir))
+        .assert()
+        .success();
+    let db2 = format!("{}/db.syl2db", dir);
+
+    for (database, extra) in [(&db, vec![]), (&db2, vec!["--two-stage"])] {
+        let rows = profile_tsv(database, &reads, &extra);
+        assert_eq!(rows.len(), 2, "{} {:?}: {:?}", database, extra, rows);
+        let ani: f64 = rows[1][4].parse().unwrap();
+        assert!(ani > 99.5, "{:?}", rows);
+    }
+
+    let out = Command::cargo_bin("weebill")
+        .unwrap()
+        .args(["query", &db, &reads])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(str::from_utf8(&out.stdout).unwrap().lines().count(), 2);
+
+    // A sample pre-sketched at c=200 cannot be compared against the c=100 database.
+    Command::cargo_bin("weebill")
+        .unwrap()
+        .args(["sketch", "-c", "200", "-r", &reads, "-d", dir])
+        .assert()
+        .success();
+    let sample = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path().to_str().unwrap().to_string())
+        .find(|p| p.ends_with(".sylsp") || p.ends_with(".sylspc"))
+        .expect("no sample sketch written");
+    Command::cargo_bin("weebill")
+        .unwrap()
+        .args(["profile", &db, &sample])
+        .assert()
+        .failure();
+    fresh();
 }
