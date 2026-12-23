@@ -1224,7 +1224,10 @@ pub fn run_ref_compress(args: RefCompressArgs) {
             let base = Path::new(f).file_name().unwrap().to_str().unwrap();
             let stem = base.strip_suffix(REF_SAMPLE_SUFFIX).unwrap_or(base);
             let out = outdir.join(format!("{}{}", stem, SAMPLE_FILE_SUFFIX));
-            let mut w = BufWriter::new(
+            // A large buffer: decompressed sketches are often GBs, and the default
+            // 8 KiB means hundreds of thousands of write syscalls per file.
+            let mut w = BufWriter::with_capacity(
+                1 << 22,
                 File::create(&out).unwrap_or_else(|_| panic!("Could not create {:?}", out)),
             );
             bincode::serialize_into(&mut w, &sketch).unwrap();
