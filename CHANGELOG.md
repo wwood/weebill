@@ -5,6 +5,8 @@ changes made in weebill.
 
 ## Unreleased
 
+## Version 0.6.0
+
 ### Added
 
 - `weebill inspect --genomes` lists the per-genome metadata held in a seekable database. For a `.sylref` that is each genome's `genome_id` (the id a `.sylspr` refers to), `file_name`, the `species`/`species_id`/`is_rep` assignment `ref-build` gave it, and its `distinctive_kmers`/`stage1_kmers` counts; for a `.syl2db` or `.syl3db` (sharded or not), the `file_name`, `first_contig_name` and `genome_size`. The names were always in both formats' footers with no way to read them back. The listing is opt-in because a production reference holds ~10^5 genomes. The `.sylref` summary now also reports `fingerprint`, the value a `.sylspr` records to bind itself to its reference, so a "reference does not match" failure can be diagnosed by comparing two references directly. Tests `test_inspect_genomes_sylref`, `test_inspect_genomes_syl2db`.
