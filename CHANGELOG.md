@@ -5,6 +5,10 @@ changes made in weebill.
 
 ## Unreleased
 
+### Added
+
+- `weebill inspect --genomes` lists the per-genome metadata held in a seekable database. For a `.sylref` that is each genome's `genome_id` (the id a `.sylspr` refers to), `file_name`, the `species`/`species_id`/`is_rep` assignment `ref-build` gave it, and its `distinctive_kmers`/`stage1_kmers` counts; for a `.syl2db` or `.syl3db` (sharded or not), the `file_name`, `first_contig_name` and `genome_size`. The names were always in both formats' footers with no way to read them back. The listing is opt-in because a production reference holds ~10^5 genomes. The `.sylref` summary now also reports `fingerprint`, the value a `.sylspr` records to bind itself to its reference, so a "reference does not match" failure can be diagnosed by comparing two references directly. Tests `test_inspect_genomes_sylref`, `test_inspect_genomes_syl2db`.
+
 ### Fixed
 
 - `profile --estimate-read-counts` no longer underestimates read counts. A genome's count was its coverage times its size over the read length, wrongly multiplied by the fraction of the sample's reads explained by the database, so counts fell further short the more of the sample was unknown. Ported from sylph 1.1.0. Test `test_estimate_read_counts_with_unknown_reads`.
@@ -14,6 +18,8 @@ changes made in weebill.
 ### Changed
 
 - Winner-take-all k-mer reassignment in `profile` is faster: genome sketches are compared by address rather than by value, which compared every k-mer of a genome once per k-mer. Profiling a simulated two-species sample against four *Escherichia* genomes went from 0.05 s to 0.01 s, with identical output.
+- Faster Golomb-Rice decoding of sorted hash sets (`compress::read_hashes`), used when reading `.sylspc`/`.syldbc`, `.sylspr` and `.sylref`. The bit reader now decodes straight from the reader's buffer (`BufRead`), loading 64 bits at a time into a 128-bit accumulator and reading unary runs with `leading_ones` and remainders with one shift, instead of one call per bit. Bytes it loads but does not need are handed back unconsumed, so the reader still stops exactly after the last byte used and the format is unchanged. Decoding is ~3-3.7x faster (34 → 104 M hashes/s through a `BufReader`, 129 M/s from memory, at c=100 density), and `ref-compress --decompress` of 12 SRA `.sylspr` sketches (1.06 GB) went from 35-39 s to 24.8 s with byte-identical output. `read_hashes`, `decode_subset` and `read_genome_sketch` (all crate-internal) now take `BufRead`; public functions still accept any `Read`. Tests `compress::tests::*`, which also compare against the previous bit-at-a-time decoder and read through `BufReader`s of 1-64 bytes.
+- `ref-compress --decompress` is faster again: the novel hashes of a `.sylspr` (usually most of a sample) are already sorted, so decoding now sorts only the reference-explained and error k-mers and merges the two, instead of sorting everything; and each output `.sylsp` is written through a 4 MiB buffer rather than 8 KiB. On the same 12 sketches, 24.8 s → 22.3 s (−1.4 s from the merge, −1.1 s from the buffer), with byte-identical output. Test `refdelta::sketch_decompress::tests::test_merge_sorted_matches_sort`.
 
 ## Version 0.5.0
 
@@ -36,11 +42,6 @@ changes made in weebill.
   - **What it misses:** every genome below 0.5x, a hidden relative at ≤10% of an abundant reference's coverage, strains above ~99.8% ANI (S. aureus NCTC8325/DSM20231, B. subtilis 168/NCIB3610), and a strain present *instead of* the reference (low ANI and π flag that instead).
   - **Caveats:** the 0.1-weight floor comes from these simulations, and real data has not been tested. Heterozygosity and collapsed repeats also give two rates in eukaryotes.
   - Tests `test_em_detect_missing_relatives`, `test_em_requires_repeat_tracking_database`, `reassign::tests::test_em_masks_relatives_repeats`, `test_fit_ztp_mixture`, `test_missing_relative_test_single_carrier_only`.
-
-### Changed
-
-- Faster Golomb-Rice decoding of sorted hash sets (`compress::read_hashes`), used when reading `.sylspc`/`.syldbc`, `.sylspr` and `.sylref`. The bit reader now decodes straight from the reader's buffer (`BufRead`), loading 64 bits at a time into a 128-bit accumulator and reading unary runs with `leading_ones` and remainders with one shift, instead of one call per bit. Bytes it loads but does not need are handed back unconsumed, so the reader still stops exactly after the last byte used and the format is unchanged. Decoding is ~3-3.7x faster (34 → 104 M hashes/s through a `BufReader`, 129 M/s from memory, at c=100 density), and `ref-compress --decompress` of 12 SRA `.sylspr` sketches (1.06 GB) went from 35-39 s to 24.8 s with byte-identical output. `read_hashes`, `decode_subset` and `read_genome_sketch` (all crate-internal) now take `BufRead`; public functions still accept any `Read`. Tests `compress::tests::*`, which also compare against the previous bit-at-a-time decoder and read through `BufReader`s of 1-64 bytes.
-- `ref-compress --decompress` is faster again: the novel hashes of a `.sylspr` (usually most of a sample) are already sorted, so decoding now sorts only the reference-explained and error k-mers and merges the two, instead of sorting everything; and each output `.sylsp` is written through a 4 MiB buffer rather than 8 KiB. On the same 12 sketches, 24.8 s → 22.3 s (−1.4 s from the merge, −1.1 s from the buffer), with byte-identical output. Test `refdelta::sketch_decompress::tests::test_merge_sorted_matches_sort`.
 
 ### Fixed
 
