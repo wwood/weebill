@@ -121,9 +121,11 @@ Sample and database sketches must use the same k-mer length (`-k`, default 31).
 The sample's subsampling rate (`-c`, default 200) must be less than or equal to the
 database's dense `-c`. Smaller values of `-c` retain more k-mers.
 
-For example, if you build a denser database with `-c 50`, profile raw reads with
-`-c 50` (or smaller). Otherwise, the sample may be skipped with an error in the log
-and no output rows, even though the command exits successfully.
+Raw reads given to `profile` or `query` are sketched at the database's `-c` when the
+requested `-c` is larger, with a warning. For example, raw reads profiled against a
+`-c 100` database are sketched at `-c 100`, even with the default `-c 200`. A
+pre-sketched sample that is sparser than the database cannot be re-sketched, so it is
+an error and the command exits with a non-zero status.
 
 ```sh
 weebill inspect gtdb.syl2db
