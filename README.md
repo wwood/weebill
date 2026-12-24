@@ -316,10 +316,15 @@ weebill profile gtdb.syldb sketches_ref/*.sylspr --reference gtdb.sylref > profi
 give the output directory with `-d`. The profile produced is identical to profiling the
 uncompressed samples — reference-delta compression is lossless.
 
+When profiling many `.sylspr` samples in one run, the reference genomes they were compressed
+against are kept for later samples, up to `--reference-cache-gb` (default 2 GB), and then
+dropped.
+
 ### Profiling closely related genomes
 
 By default, Weebill uses sylph's winner-take-all method to assign each shared k-mer
-to the candidate genome with the highest ANI. If closely related organisms occur in
+to the candidate genome with the highest ANI (ties go to the genome with more k-mers found
+in the sample, then to the first genome name). If closely related organisms occur in
 the same sample, this can inflate the estimated coverage of one and underestimate the
 other.
 

@@ -14,6 +14,7 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const REFDB_MAGIC: &[u8; 4] = b"SYLR";
@@ -787,6 +788,8 @@ pub struct RefIndex {
     cache: Mutex<FxHashMap<u32, Arc<Vec<u64>>>>,
     /// decoded 2-bit genome sequences, loaded on demand and cached.
     seq_cache: Mutex<FxHashMap<u32, Arc<GenomeSeq>>>,
+    /// Approximate heap bytes held by `cache` and `seq_cache` (see `trim_cache`).
+    cache_bytes: AtomicUsize,
     compression_only: bool,
 }
 
@@ -967,6 +970,7 @@ fn open_ref_index_from_store(store: RefStore, mode: RefOpenMode) -> io::Result<R
         store,
         cache: Mutex::new(FxHashMap::default()),
         seq_cache: Mutex::new(FxHashMap::default()),
+        cache_bytes: AtomicUsize::new(0),
         compression_only: matches!(mode, RefOpenMode::CompressionOnly),
     })
 }
@@ -1042,7 +1046,10 @@ impl RefIndex {
         arr.extend_from_slice(&complement[i..]);
         arr.extend_from_slice(&sparse[j..]);
         let arc = Arc::new(arr);
-        self.cache.lock().unwrap().insert(g, arc.clone());
+        if self.cache.lock().unwrap().insert(g, arc.clone()).is_none() {
+            self.cache_bytes
+                .fetch_add(arc.len() * std::mem::size_of::<u64>(), Ordering::Relaxed);
+        }
         Ok(arc)
     }
 
@@ -1061,8 +1068,42 @@ impl RefIndex {
             read_genome_seq_block(&mut br)?
         };
         let arc = Arc::new(seq);
-        self.seq_cache.lock().unwrap().insert(g, arc.clone());
+        if self
+            .seq_cache
+            .lock()
+            .unwrap()
+            .insert(g, arc.clone())
+            .is_none()
+        {
+            let bytes: usize = arc.contigs.iter().map(|(_, s)| s.len()).sum();
+            self.cache_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
         Ok(Some(arc))
+    }
+
+    /// Drop every cached genome if the caches hold more than `max_bytes`.
+    ///
+    /// `load_genome`/`load_genome_seq` cache each reference genome a sample is
+    /// decoded against, so that later samples can reuse it. Without a limit the
+    /// caches grow with every new genome seen and, over a long run of samples,
+    /// towards the size of the whole reference. Genomes still in use by a sample
+    /// being decoded stay alive through their `Arc`s.
+    pub fn trim_cache(&self, max_bytes: usize) {
+        if self.cache_bytes.load(Ordering::Relaxed) <= max_bytes {
+            return;
+        }
+        let mut cache = self.cache.lock().unwrap();
+        let mut seq_cache = self.seq_cache.lock().unwrap();
+        cache.clear();
+        cache.shrink_to_fit();
+        seq_cache.clear();
+        seq_cache.shrink_to_fit();
+        self.cache_bytes.store(0, Ordering::Relaxed);
+    }
+
+    /// Approximate bytes held by the genome caches.
+    pub fn cache_bytes(&self) -> usize {
+        self.cache_bytes.load(Ordering::Relaxed)
     }
 
     #[inline]

@@ -822,6 +822,13 @@ pub struct ContainArgs {
     )]
     pub reference: Option<String>,
     #[clap(
+        long = "reference-cache-gb",
+        default_value_t = 2.0,
+        help_heading = "INPUT/OUTPUT",
+        help = "Memory (GB) for reference genomes kept between *.sylspr samples. Decoding a sample loads the reference genomes it was compressed against; they are kept for later samples until this much is held, then all are dropped. 0 drops them after every sample."
+    )]
+    pub reference_cache_gb: f64,
+    #[clap(
         long = "log-reassignments",
         help = "Output information for how k-mers for genomes are reassigned during `profile`. Caution: can be verbose and slows down computation."
     )]

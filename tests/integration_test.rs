@@ -751,6 +751,42 @@ fn test_refdelta_query_with_reference() {
         "query of .sylspr via --reference differs from query of original .sylsp"
     );
 
+    // `profile` of several .sylspr must not depend on --reference-cache-gb: 0 drops
+    // the cached reference genomes after every sample, so the second copy is
+    // decoded from scratch.
+    fs::copy(
+        format!("{}/o157_reads.fastq.gz.sylspr", dir),
+        format!("{}/copy.sylspr", dir),
+    )
+    .unwrap();
+    let profile_with_cache = |gb: &str| -> String {
+        let mut cmd = Command::cargo_bin("weebill").unwrap();
+        let out = cmd
+            .arg("profile")
+            .arg(format!("{}/db.syldb", dir))
+            .arg(format!("{}/o157_reads.fastq.gz.sylspr", dir))
+            .arg(format!("{}/copy.sylspr", dir))
+            .arg("--reference")
+            .arg(format!("{}/ref.sylref", dir))
+            .arg("--reference-cache-gb")
+            .arg(gb)
+            .arg("-t")
+            .arg("1")
+            .output()
+            .expect("Output failed");
+        assert!(out.status.success());
+        let mut lines: Vec<String> = str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| l.replace("copy.sylspr", "o157_reads.fastq.gz.sylspr"))
+            .collect();
+        lines.sort();
+        lines.join("\n")
+    };
+    let cached = profile_with_cache("2");
+    assert!(cached.contains("e.coli-o157.fasta.gz"));
+    assert_eq!(cached, profile_with_cache("0"));
+
     // a .sylspr without --reference must fail
     let mut cmd = Command::cargo_bin("weebill").unwrap();
     cmd.arg("query")
@@ -4926,4 +4962,76 @@ fn test_raw_reads_default_c_against_denser_database() {
         .assert()
         .failure();
     fresh();
+}
+
+/// Winner-take-all must not depend on thread timing. Near-identical genomes often
+/// tie on ANI (the adjusted ANI is capped at 100), and the shared k-mers used to go
+/// to whichever tied genome pass 1 happened to finish first. Here `small` is the
+/// first 1 Mbp of `big`, and `twin_a`/`twin_b` are the same sequence under two
+/// names; the reads cover all of `big` and the twins, so every pair ties at 100%
+/// ANI. The tie goes to the genome with more k-mers found (`big`), then to the
+/// first name (`twin_a`), whatever the database order or thread count.
+#[serial]
+#[test]
+fn test_winner_take_all_ties_are_deterministic() {
+    let dir = "./tests/results/wta_ties";
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).unwrap();
+    let core = random_seq(1_000_000, 81);
+    let extra = random_seq(300_000, 82);
+    let twin = random_seq(1_000_000, 83);
+    let small = format!("{}/small.fasta.gz", dir);
+    let big = format!("{}/big.fasta.gz", dir);
+    let twin_a = format!("{}/twin_a.fasta.gz", dir);
+    let twin_b = format!("{}/twin_b.fasta.gz", dir);
+    write_gz_fasta(&small, "small", &core);
+    write_gz_fasta(&big, "big", &[&core[..], &extra[..]].concat());
+    write_gz_fasta(&twin_a, "twin_a", &twin);
+    write_gz_fasta(&twin_b, "twin_b", &twin);
+    simulate_reads(
+        &format!("{}/reads.fq", dir),
+        &[(big.as_str(), 10.), (twin_a.as_str(), 10.)],
+        84,
+    );
+    let mut cmd = Command::cargo_bin("weebill").unwrap();
+    cmd.arg("sketch")
+        .arg("-r")
+        .arg(format!("{}/reads.fq", dir))
+        .arg("-d")
+        .arg(dir)
+        .assert()
+        .success();
+    let _ = fs::remove_file(format!("{}/reads.fq", dir));
+    let sample = format!("{}/reads.fq.sylsp", dir);
+
+    let mut expected: Option<Vec<Vec<String>>> = None;
+    for (name, order) in [
+        ("forward", [&small, &big, &twin_a, &twin_b]),
+        ("reverse", [&twin_b, &twin_a, &big, &small]),
+    ] {
+        let genomes: Vec<&str> = order.iter().map(|s| s.as_str()).collect();
+        let db = em_db(dir, name, &genomes);
+        for threads in ["1", "8", "8"] {
+            let rows = profile_tsv(
+                &db,
+                &sample,
+                &["--reassign", "winner-take-all", "-t", threads],
+            );
+            let genomes: Vec<&str> = rows[1..].iter().map(|r| r[1].as_str()).collect();
+            assert_eq!(
+                genomes,
+                vec![big.as_str(), twin_a.as_str()],
+                "{} -t {}: {:?}",
+                name,
+                threads,
+                rows
+            );
+            // Everything except the sample name column is identical between runs.
+            let body: Vec<Vec<String>> = rows.iter().map(|r| r[1..].to_vec()).collect();
+            match &expected {
+                None => expected = Some(body),
+                Some(e) => assert_eq!(e, &body, "{} -t {}", name, threads),
+            }
+        }
+    }
 }

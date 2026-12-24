@@ -5,8 +5,13 @@ changes made in weebill.
 
 ## Unreleased
 
+### Added
+
+- `profile`/`query` `--reference-cache-gb` (default 2) caps the memory used to keep reference genomes between `.sylspr` samples. Decoding a sample loads the `.sylref` genomes it was compressed against, and these were cached for the whole run, so a long run of samples grew towards the size of the whole reference: 0.44 → 2.9 GB resident over just 50 SRA samples against a 45 GB `.sylref`, about 50 MB per sample. The cache is now dropped whenever it exceeds the cap after a sample is decoded. Test `test_refdelta_query_with_reference` checks that `0` (drop after every sample) gives the same profile.
+
 ### Fixed
 
+- Winner-take-all `profile` output no longer depends on thread timing. Genomes that tie on ANI, common for near-identical genomes because the adjusted ANI is capped at 100, split their shared k-mers by whichever finished pass 1 first, so a sample dominated by one such genome could give all of its abundance to one genome in one run and split it between two in the next. The tie now goes to the genome with more k-mers found in the sample, then to the first genome and contig name. Rows with equal abundance are also printed in name order. Test `test_winner_take_all_ties_are_deterministic`.
 - `profile` and `query` no longer skip raw reads whose `-c` is larger than the database's (dense) `-c`, which they did with only a logged error, printing a header-only profile and exiting 0. The default `-c 200` therefore gave an empty profile against any denser database, such as a `-c 100` `.syl2db`. Raw reads are now sketched at the database's `-c`, with a warning. A pre-sketched sample sparser than the database cannot be re-sketched, and is now an error with a non-zero exit, rather than being skipped despite the log saying "Exiting". Test `test_raw_reads_default_c_against_denser_database`; `test_two_stage_profile_raw_reads` updated.
 
 ## Version 0.6.0

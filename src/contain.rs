@@ -970,6 +970,7 @@ pub fn contain(mut args: ContainArgs, pseudotax_in: bool) {
                 );
                 let stats_vec_seq_2 = match args.reassign {
                     ReassignMode::WinnerTakeAll => {
+                        sort_by_wta_priority(&mut stats_vec_seq);
                         let winner_map = winner_table(&stats_vec_seq, args.log_reassignments);
                         let remaining_genomes = stats_vec_seq
                             .iter()
@@ -1058,16 +1059,23 @@ pub fn contain(mut args: ContainArgs, pseudotax_in: bool) {
                 }
             }
 
+            // Ties are broken by genome and contig name: the results were collected
+            // in thread-completion order, which changes from run to run.
             if args.pseudotax {
                 stats_vec_seq.sort_by(|x, y| {
                     y.rel_abund
                         .unwrap()
-                        .partial_cmp(&x.rel_abund.unwrap())
-                        .unwrap()
+                        .total_cmp(&x.rel_abund.unwrap())
+                        .then_with(|| x.gn_name.cmp(y.gn_name))
+                        .then_with(|| x.contig_name.cmp(y.contig_name))
                 });
             } else {
-                stats_vec_seq
-                    .sort_by(|x, y| y.final_est_ani.partial_cmp(&x.final_est_ani).unwrap());
+                stats_vec_seq.sort_by(|x, y| {
+                    y.final_est_ani
+                        .total_cmp(&x.final_est_ani)
+                        .then_with(|| x.gn_name.cmp(y.gn_name))
+                        .then_with(|| x.contig_name.cmp(y.contig_name))
+                });
             }
 
             let mut out_writer = out_writer.lock().unwrap();
@@ -1713,6 +1721,30 @@ fn estimate_covered_bases(
     f64::min(num_covered_bases / num_tentative_bases, 1.)
 }
 
+/// Order pass-1 results for `winner_table`: highest ANI first, then most k-mers
+/// found in the sample, then genome and contig name.
+///
+/// `winner_table` gives each k-mer to the first genome in this order that carries
+/// it (a later genome takes it only with a strictly higher ANI). Pass 1 collects
+/// its results in thread-completion order, so without this sort two genomes with
+/// equal ANI -- common for near-identical genomes, whose adjusted ANI is capped at
+/// 100 -- would split their shared k-mers differently from run to run.
+fn sort_by_wta_priority(results: &mut [AniResult]) {
+    results.sort_by(|a, b| {
+        b.final_est_ani
+            .total_cmp(&a.final_est_ani)
+            .then_with(|| b.containment_index.0.cmp(&a.containment_index.0))
+            .then_with(|| a.gn_name.cmp(b.gn_name))
+            .then_with(|| a.contig_name.cmp(b.contig_name))
+            .then_with(|| {
+                a.genome_sketch
+                    .genome_kmers
+                    .len()
+                    .cmp(&b.genome_sketch.genome_kmers.len())
+            })
+    });
+}
+
 fn winner_table<'a>(
     results: &'a Vec<AniResult>,
     log_reassign: bool,
@@ -1923,12 +1955,15 @@ fn get_seq_sketch_with_meta(
                 panic!("The sketch `{}` could not be opened", &read_sketch_file)
             });
             let mut read_reader = BufReader::with_capacity(10_000_000, file);
-            crate::refdelta::decompress_seq_with_meta(&mut read_reader, db).unwrap_or_else(|e| {
-                panic!(
-                    "Could not decode `{}` with the given --reference: {}",
-                    read_sketch_file, e
-                )
-            })
+            let decoded = crate::refdelta::decompress_seq_with_meta(&mut read_reader, db)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "Could not decode `{}` with the given --reference: {}",
+                        read_sketch_file, e
+                    )
+                });
+            db.trim_cache((args.reference_cache_gb.max(0.) * 1e9) as usize);
+            decoded
         } else {
             let file = File::open(read_sketch_file).unwrap_or_else(|_| {
                 panic!("The sketch `{}` could not be opened", &read_sketch_file)
