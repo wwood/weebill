@@ -971,7 +971,11 @@ pub fn contain(mut args: ContainArgs, pseudotax_in: bool) {
                 let stats_vec_seq_2 = match args.reassign {
                     ReassignMode::WinnerTakeAll => {
                         sort_by_wta_priority(&mut stats_vec_seq);
-                        let winner_map = winner_table(&stats_vec_seq, args.log_reassignments);
+                        let winner_map = winner_table(
+                            &stats_vec_seq,
+                            &sequence_sketch.kmer_counts,
+                            args.log_reassignments,
+                        );
                         let remaining_genomes = stats_vec_seq
                             .iter()
                             .map(|x| x.genome_sketch)
@@ -1745,15 +1749,23 @@ fn sort_by_wta_priority(results: &mut [AniResult]) {
     });
 }
 
+/// Map each k-mer to the genome that wins it in winner-take-all reassignment.
+///
+/// Only k-mers found in the sample (count > 0) are stored: `get_stats` looks the
+/// map up for no others, so the profile is unchanged. Storing every k-mer of every
+/// pass-1 genome made the map scale with the total size of those genomes, which
+/// reached ~100 GB for a sample whose pass-1 genomes included large eukaryotes.
 fn winner_table<'a>(
     results: &'a Vec<AniResult>,
+    kmer_counts: &FxHashMap<Kmer, u32>,
     log_reassign: bool,
 ) -> FxHashMap<Kmer, (f64, &'a GenomeSketch, bool)> {
+    let in_sample = |kmer: &Kmer| kmer_counts.get(kmer).is_some_and(|&c| c > 0);
     let mut kmer_to_genome_map: FxHashMap<_, _> = FxHashMap::default();
     for res in results.iter() {
         //let gn_sketch = &genome_sketches[res.genome_sketch_index];
         let gn_sketch = res.genome_sketch;
-        for kmer in gn_sketch.genome_kmers.iter() {
+        for kmer in gn_sketch.genome_kmers.iter().filter(|k| in_sample(k)) {
             let v = kmer_to_genome_map.entry(*kmer).or_insert((
                 res.final_est_ani,
                 res.genome_sketch,
@@ -1770,6 +1782,7 @@ fn winner_table<'a>(
                 .as_ref()
                 .unwrap()
                 .iter()
+                .filter(|k| in_sample(k))
             {
                 let v = kmer_to_genome_map.entry(*kmer).or_insert((
                     res.final_est_ani,
@@ -1799,8 +1812,11 @@ fn winner_table<'a>(
         (0..results.len()).into_par_iter().for_each(|i| {
             let res = &results[i];
             let mut reassign_edge_map = FxHashMap::default();
+            // Only k-mers found in the sample are in the map.
             for kmer in res.genome_sketch.genome_kmers.iter() {
-                let value = kmer_to_genome_map[kmer].1;
+                let Some(&(_, value, _)) = kmer_to_genome_map.get(kmer) else {
+                    continue;
+                };
                 if !std::ptr::eq(value, res.genome_sketch) {
                     let edge_count = reassign_edge_map
                         .entry((sketch_to_index[&(value as *const GenomeSketch as usize)], i))
